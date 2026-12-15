@@ -25,10 +25,11 @@ void AsyncWorker::run() {
                     if(task.isFunc){
                         pyResult = conn_->runPy(task.script, task.arguments, task.priority, task.parallelism, 0,
                                                 task.clearMemory, task.requestFormat, task.pickleTableToList,
-                                                task.disableDecimal);
+                                                task.disableDecimal, false, {}, task.compression);
                     }
                     else{
-                        pyResult = conn_->runPy(task.script, task.priority, task.parallelism, 0, task.clearMemory,task.pickleTableToList, task.disableDecimal);
+                        pyResult = conn_->runPy(task.script, task.priority, task.parallelism, 0, task.clearMemory,
+                                                task.pickleTableToList, task.disableDecimal, false, {}, task.compression);
                     }
                 }
                 else {
@@ -41,10 +42,10 @@ void AsyncWorker::run() {
                             }
                             args.push_back(arg.constant);
                         }
-                        result = conn_->run(task.script, args, task.priority, task.parallelism, 0, task.clearMemory);
+                        result = conn_->run(task.script, args, task.priority, task.parallelism, 0, task.clearMemory, task.compression);
                     }
                     else{
-                        result = conn_->run(task.script, task.priority, task.parallelism, 0, task.clearMemory);
+                        result = conn_->run(task.script, task.priority, task.parallelism, 0, task.clearMemory, task.compression);
                     }
                 }
                 break;

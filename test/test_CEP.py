@@ -8030,3 +8030,153 @@ class TestEvent(object):
         with pytest.raises(ValueError, match="Must specify exparam for DECIMAL"):
             class Decimal128MissPrecision(Event):
                 v_decimal128: Vector[keys.DT_DECIMAL128]
+class TestEventClientStateCallback(object):
+
+    def test_eventclient_register_state_callback(self):
+        func_name = inspect.currentframe().f_code.co_name
+        input_tbl = f"{func_name}_input"
+        output_tbl = f"{func_name}_output"
+
+        conn = ddb.Session(HOST, PORT, USER, PASSWD, enablePickle=False)
+
+        class EventScalarBoolCb(Event):
+            _event_name = func_name
+            s_bool: Scalar[keys.DT_BOOL]
+            eventTime: Scalar[keys.DT_TIMESTAMP]
+
+        scripts = f"""
+            subscribers = select * from getStreamingStat().pubTables where tableName=`{output_tbl};
+            for(subscriber in subscribers){{
+                ip_port = subscriber.subscriber.split(":");
+                stopPublishTable(ip_port[0],int(ip_port[1]),subscriber.tableName,subscriber.actions);
+            }}
+            try{{dropStreamEngine(`{func_name}_serOutput)}} catch(ex) {{}}
+            try{{dropStreamEngine(`{func_name}_cep1)}} catch(ex) {{}}
+            try{{unsubscribeTable(,`{input_tbl}, `{func_name}_subopt)}} catch(ex){{}}
+            try{{undef(`{func_name}_eventTest, SHARED)}} catch(ex) {{}}
+            try{{undef(`{input_tbl}, SHARED)}} catch(ex) {{}}
+            try{{undef(`{output_tbl}, SHARED)}} catch(ex) {{}}
+
+            share table(100:0,`s_bool`eventTime,[BOOL,TIMESTAMP]) as `{func_name}_eventTest
+            class {func_name}{{
+                s_bool::BOOL
+                eventTime::TIMESTAMP
+                def {func_name}(s_bool_){{
+                    s_bool=s_bool_
+                    eventTime=now()
+                }}
+            }}
+            class {func_name}Monitor:CEPMonitor{{
+                def {func_name}Monitor(){{}}
+                def update{func_name}(event){{
+                    insert into {func_name}_eventTest values(event.s_bool,event.eventTime)
+                    emitEvent(event)
+                }}
+                def onload(){{
+                    addEventListener(update{func_name},'{func_name}',,'all')
+                }}
+            }}
+            dummy = table(array(TIMESTAMP, 0) as eventTime, array(STRING, 0) as eventType, array(BLOB, 0) as blobs, array(BOOL, 0) as s_bool)
+            share streamTable(array(TIMESTAMP, 0) as eventTime, array(STRING, 0) as eventType, array(BLOB, 0) as blobs, array(BOOL, 0) as s_bool) as {input_tbl}
+            share streamTable(array(TIMESTAMP, 0) as eventTime, array(STRING, 0) as eventType, array(BLOB, 0) as blobs, array(BOOL, 0) as s_bool) as {output_tbl}
+            schema = table(1:0, `eventType`eventField`fieldType`fieldTypeId`fieldFormId, [STRING, STRING, STRING, INT[], INT[]])
+            insert into schema values("{func_name}", "s_bool,eventTime", "BOOL,TIMESTAMP", [[BOOL,TIMESTAMP]], [[SCALAR,SCALAR]])
+            outputSerializer = streamEventSerializer(name=`{func_name}_serOutput, eventSchema=schema, outputTable={output_tbl}, eventTimeField = "eventTime", commonField="s_bool")
+            engine = createCEPEngine('{func_name}_cep1', <{func_name}Monitor()>, dummy, [{func_name}], 1, 'eventTime', 10000, outputSerializer)
+            subscribeTable(,`{input_tbl}, `{func_name}_subopt, 0, getStreamEngine('{func_name}_cep1'),true)
+        """
+        conn.run(scripts)
+        sender = EventSender(conn, input_tbl, [EventScalarBoolCb],
+                             eventTimeFields=["eventTime"], commonFields=["s_bool"])
+
+        states = []
+
+        def on_state(state, info, err):
+            states.append((getattr(state, "name", str(state)), info.table_name, err))
+            return True
+
+        received = []
+        client = EventClient([EventScalarBoolCb], eventTimeFields=["eventTime"],
+                             commonFields=["s_bool"], callback=on_state)
+        try:
+            client.subscribe(HOST, PORT, lambda event: received.append(event), output_tbl, "cb_action",
+                             resub=True, userName=USER, password=PASSWD)
+
+            status = None
+            for _ in range(75):
+                status = client.get_subscription_status(HOST, PORT, output_tbl, "cb_action")
+                if getattr(status.state, "name", "") == "Connected":
+                    break
+                sleep(0.2)
+
+            assert getattr(status.state, "name", "") == "Connected", (
+                "EventClient 订阅未进入 Connected，实际 %r"
+                % (getattr(status.state, "name", status.state),)
+            )
+            assert any(item[0] == "Connected" for item in states), (
+                "注册的回调未收到 Connected，实际 %r" % (states,)
+            )
+
+            assert status.info.table_name == output_tbl
+            assert status.info.action_name == "cb_action"
+            all_statuses = client.subscription_statuses
+            key = "%s/%s/%s/%s" % (HOST, PORT, output_tbl, "cb_action")
+            assert key in all_statuses, (
+                "subscription_statuses 应包含 %s，实际 %r" % (key, list(all_statuses))
+            )
+            assert getattr(all_statuses[key].state, "name", "") == "Connected"
+
+            sender.sendEvent(EventScalarBoolCb(
+                s_bool=True, eventTime=np.datetime64("2024-03-25T12:30:05.000", "ms")))
+            for _ in range(50):
+                if received:
+                    break
+                sleep(0.2)
+            assert received, "注册状态回调后事件未被 handler 收到"
+        finally:
+            try:
+                client.unsubscribe(HOST, PORT, output_tbl, "cb_action")
+            except Exception:
+                pass
+            try:
+                client.exit()
+            except Exception:
+                pass
+            conn.run(f"""
+                subscribers = select * from getStreamingStat().pubTables where tableName=`{output_tbl};
+                for(subscriber in subscribers){{
+                    ip_port = subscriber.subscriber.split(":");
+                    stopPublishTable(ip_port[0],int(ip_port[1]),subscriber.tableName,subscriber.actions);
+                }}
+                try{{dropStreamEngine(`{func_name}_serOutput)}} catch(ex) {{}}
+                try{{dropStreamEngine(`{func_name}_cep1)}} catch(ex) {{}}
+                try{{unsubscribeTable(,`{input_tbl}, `{func_name}_subopt)}} catch(ex){{}}
+                try{{undef(`{func_name}_eventTest, SHARED)}} catch(ex) {{}}
+                try{{undef(`{input_tbl}, SHARED)}} catch(ex) {{}}
+                try{{undef(`{output_tbl}, SHARED)}} catch(ex) {{}}
+            """)
+            conn.close()
+
+    def test_eventclient_callback_argument_validation(self):
+        func_name = inspect.currentframe().f_code.co_name
+
+        class EventScalarBoolNoCb(Event):
+            _event_name = func_name
+            s_bool: Scalar[keys.DT_BOOL]
+            eventTime: Scalar[keys.DT_TIMESTAMP]
+
+        for bad in ("not-callable", 123, [], {}):
+            with pytest.raises(TypeError, match="callback must be callable or None"):
+                EventClient([EventScalarBoolNoCb], eventTimeFields=["eventTime"],
+                            commonFields=["s_bool"], callback=bad)
+
+        client = EventClient([EventScalarBoolNoCb], eventTimeFields=["eventTime"],
+                             commonFields=["s_bool"])
+        try:
+            assert client.subscription_statuses == {}
+            assert client.getSubscriptionTopics() == []
+        finally:
+            try:
+                client.exit()
+            except Exception:
+                pass

@@ -29,6 +29,9 @@ from .session import (
 from .streaming import (
     StreamDeserializer,
     StreamDeserializer as streamDeserializer,
+    SubscribeInfo,
+    SubscribeState,
+    SubscribeStatus,
     StreamingClient,
     StreamingClientConfig,
     SubscriptionConfig,
@@ -76,7 +79,7 @@ from .writer import (
     MultithreadedTableWriterThreadStatus,
 )
 
-__version__ = "3.0.6.2"
+__version__ = "3.0.6.3"
 
 name = "dolphindb"
 
@@ -99,6 +102,9 @@ __all__ = [
     "MultithreadedTableWriterThreadStatus",
     "StreamDeserializer",
     "streamDeserializer",
+    "SubscribeInfo",
+    "SubscribeState",
+    "SubscribeStatus",
     "StreamingClient",
     "StreamingClientConfig",
     "SubscriptionConfig",

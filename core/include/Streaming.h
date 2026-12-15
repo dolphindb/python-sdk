@@ -1,5 +1,6 @@
 #ifndef _STREAMING_H_
 #define _STREAMING_H_
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -77,6 +78,40 @@ using EventMessageHandler = std::function<void(const std::string&, std::vector<C
 #define DEFAULT_ACTION_NAME "cppStreamingAPI"
 constexpr int DEFAULT_QUEUE_CAPACITY = 65536;
 
+// Subscription lifecycle states reported to the user-registered state callback
+// and exposed through the local subscription status query. The semantics mirror
+// the C++ API AC-516 callback with an added ResubscribeFailed state carrying
+// the failure reason of a resubscription attempt.
+enum class SubscribeState {
+    Connected = 0,
+    Disconnected = 1,
+    Resubscribing = 2,
+    ResubscribeFailed = 3,
+};
+
+// Plain identity of one subscription as originally passed by the user. The
+// host/port are never rewritten by HA failover or backup-site switching, so the
+// key stays stable across reconnects.
+struct EXPORT_DECL SubscribeStateInfo {
+    string host;
+    int port = -1;
+    string tableName;
+    string actionName;
+};
+
+struct EXPORT_DECL SubscribeStatusRecord {
+    SubscribeStateInfo info;
+    SubscribeState state = SubscribeState::Disconnected;
+    string lastError;
+    int64_t reconnectAttempts = 0;
+};
+
+// Return false to abort further resubscription of the reported subscription;
+// true (or any exception, which is logged and swallowed) keeps the default
+// retry behavior. Invoked without any internal lock held.
+using SubscribeStateCallback = std::function<bool(
+    SubscribeState, const SubscribeStateInfo &, const std::string &)>;
+
 class StreamingClientImpl;
 class EXPORT_DECL StreamDeserializer {
 public:
@@ -140,6 +175,19 @@ struct EXPORT_DECL SubscribeInfo {
 	int port;
 	string tableName;
 	string actionName;
+	// Original user-supplied endpoint identity, kept immutable across HA leader
+	// switches and backup-site failover.
+	SubscribeStateInfo origInfo;
+	// Canonical identity "host/port/tableName/actionName" built from origInfo.
+	string subKey;
+	// Monotonic generation assigned on every explicit subscribe() call so an
+	// old unsubscribe/reconnect can never cancel or revive a newer subscription
+	// with the same key.
+	uint64_t subGen = 0;
+	// Connection generation, assigned on every successful (re)connection. The
+	// ActivePublisher snapshots it so a late EOF from a superseded connection
+	// can be told apart from the current one.
+	uint64_t connGen = 0;
 	long long offset;
 	bool resub;
 	VectorSP filter;
@@ -211,6 +259,19 @@ public:
     virtual ~StreamingClient();
 	bool isExit();
 	void exit();
+
+	// Registers the client-level subscription state callback. Must be called
+	// before any subscribe; passing an empty callback disables notifications.
+	void setStateCallback(SubscribeStateCallback callback);
+	// When enabled (used by Python bindings), initial subscribe registers
+	// metadata and defers Connected callback + publisher push until the binding
+	// finishes recording topicThread_, so Connected callbacks see the topic.
+	void setDeferInitialConnect(bool defer);
+	void completeInitialConnect(const string &subKey);
+	// Local (zero-RPC) subscription status queries. getSubscriptionStatus throws
+	// if the subscription is unknown or already unsubscribed.
+	SubscribeStatusRecord getSubscriptionStatus(const string &subKey);
+	std::vector<SubscribeStatusRecord> getSubscriptionStatuses();
 
 protected:
     SubscribeInfo subscribeInternal(string host, int port, string tableName, string actionName = DEFAULT_ACTION_NAME,

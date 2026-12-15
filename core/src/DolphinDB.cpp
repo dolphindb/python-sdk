@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <random>
 #include <cstddef>
 #include <ctime>
 #include <exception>
@@ -128,7 +129,7 @@ DBConnection::DBConnection(DBConnection&& oth) :
 		initialScript_(std::move(oth.initialScript_)), ha_(oth.ha_), enableSSL_(oth.enableSSL_),
 		asynTask_(oth.asynTask_), compress_(oth.compress_), nodes_(std::move(oth.nodes_)),
 		lastConnNodeIndex_(oth.lastConnNodeIndex_), parser_(oth.parser_), protocol_(oth.protocol_),
-		reconnect_(oth.reconnect_), closed_(oth.closed_), msg_(oth.msg_),
+		reconnect_(oth.reconnect_), closed_(oth.closed_.load()), msg_(oth.msg_),
 		tryReconnectNums_(oth.tryReconnectNums_), runSeqNo_(oth.runSeqNo_), nodeMap_(std::move(oth.nodeMap_)) {}
 
 DBConnection& DBConnection::operator=(DBConnection&& oth) {
@@ -148,7 +149,7 @@ DBConnection& DBConnection::operator=(DBConnection&& oth) {
 	parser_ = oth.parser_;
 	protocol_ = oth.protocol_;
 	reconnect_ = oth.reconnect_;
-	closed_ = oth.closed_;
+	closed_ = oth.closed_.load();
 	msg_ = oth.msg_;
 	tryReconnectNums_ = oth.tryReconnectNums_;
 	runSeqNo_ = oth.runSeqNo_;
@@ -519,6 +520,73 @@ std::string extractRefId(const std::string& errorMsg) {
     return "";
 }
 
+namespace {
+// This bounds resolution recovery, not an in-flight socket operation.
+// The delay uses full jitter so that clients recovering from the same node
+// restart do not retry the controller in lockstep.
+class ChunkResolutionRetry {
+public:
+    bool wait(const std::atomic<bool>& closed) {
+        using Clock = std::chrono::steady_clock;
+        auto now = Clock::now();
+        if (deadline_ == Clock::time_point{}) {
+            start_ = now;
+            deadline_ = now + std::chrono::seconds(40);
+        }
+        static thread_local std::mt19937 generator{std::random_device{}()};
+        std::uniform_int_distribution<long long> distribution(0, delay_.count());
+        auto until = std::min(now + std::chrono::milliseconds(distribution(generator)), deadline_);
+        while (!closed && now < until) {
+            auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(until - now);
+            Util::sleep(static_cast<int>(std::max(1LL, std::min(50LL, static_cast<long long>(remaining.count())))));
+            now = Clock::now();
+        }
+        delay_ = std::min(delay_ * 2, std::chrono::milliseconds(1000));
+        return !closed && Clock::now() < deadline_;
+    }
+
+    int rounds() const { return rounds_; }
+    void addRound() { ++rounds_; }
+
+    long long elapsedMillis() const {
+        if (start_ == std::chrono::steady_clock::time_point{})
+            return 0;
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start_).count();
+    }
+
+    void logStarted(DBConnectionImpl* conn, const std::string& err) const {
+        LOG_WARN("Chunk resolution recovery started on " + address(conn) +
+                 ", retrying on the original connection for up to 40s: " + err);
+    }
+
+    void logStopped(DBConnectionImpl* conn, const std::string& reason, const std::string& err) const {
+        LOG_WARN("Chunk resolution recovery stopped on " + address(conn) +
+                 " after " + std::to_string(rounds_) + " retry round(s) (elapsed=" +
+                 std::to_string(elapsedMillis()) + "ms, reason=" + reason + "): " + err);
+    }
+
+    void logSucceeded(DBConnectionImpl* conn) const {
+        LOG_INFO("Chunk resolution recovery succeeded on " + address(conn) +
+                 " after " + std::to_string(rounds_) + " retry round(s) (elapsed=" +
+                 std::to_string(elapsedMillis()) + "ms)");
+    }
+
+private:
+    static std::string address(DBConnectionImpl* conn) {
+        std::string host;
+        int port = 0;
+        conn->getHostPort(host, port);
+        return host + ":" + std::to_string(port);
+    }
+
+    std::chrono::steady_clock::time_point deadline_{};
+    std::chrono::steady_clock::time_point start_{};
+    std::chrono::milliseconds delay_{100};
+    int rounds_ = 0;
+};
+} // namespace
+
 long DBConnection::nextSeqNo() {
     ++runSeqNo_;
     if (runSeqNo_ <= 0)
@@ -526,15 +594,32 @@ long DBConnection::nextSeqNo() {
     return runSeqNo_;
 }
 
-ConstantSP DBConnection::run(const string& script, int priority, int parallelism, int fetchSize, bool clearMemory) {
+ConstantSP DBConnection::run(const string& script, int priority, int parallelism, int fetchSize, bool clearMemory,
+                             REQUEST_COMPRESSION compression) {
     if (nodes_.empty()==false) {
 		long seqNo = nextSeqNo();
+        ChunkResolutionRetry resolutionRetry;
 		while(closed_ == false){
 			try {
-				return conn_->run(script, priority, parallelism, fetchSize, clearMemory, seqNo);
+				ConstantSP result = conn_->run(script, priority, parallelism, fetchSize, clearMemory, seqNo, compression);
+                if (resolutionRetry.rounds() > 0)
+                    resolutionRetry.logSucceeded(conn_.get());
+                return result;
             } catch (TagResponse &e) {
                 if (extractRefId(e.what()) == "S04009") {
                     throw;
+                }
+                if (e.getTagType() == TagType::TT_ChunkResolutionException) {
+                    if (resolutionRetry.rounds() == 0)
+                        resolutionRetry.logStarted(conn_.get(), e.rawMsg());
+                    if (!resolutionRetry.wait(closed_)) {
+                        resolutionRetry.logStopped(conn_.get(),
+                                                   closed_ ? "connection closed" : "recovery window reached", e.rawMsg());
+                        throw;
+                    }
+                    resolutionRetry.addRound();
+                    if (seqNo > 0) seqNo = -seqNo;
+                    continue;
                 }
                 std::string host;
                 int port = 0;
@@ -569,25 +654,42 @@ ConstantSP DBConnection::run(const string& script, int priority, int parallelism
             }
 		}
     } else {
-        return conn_->run(script, priority, parallelism, fetchSize, clearMemory);
+        return conn_->run(script, priority, parallelism, fetchSize, clearMemory, 0, compression);
     }
-    return NULL;
+    throw RuntimeException("Connection closed during request execution.");
 }
 
 py::object DBConnection::runPy(
     const string &script, int priority, int parallelism,
     int fetchSize, bool clearMemory, bool pickleTableToList, bool disableDecimal, bool withTableSchema,
-    const converter::ArrayVectorToColumns &arrayVectorToColumns
+    const converter::ArrayVectorToColumns &arrayVectorToColumns,
+    REQUEST_COMPRESSION compression
 ) {
     if (nodes_.empty() == false) {
 		long seqNo = nextSeqNo();
+        ChunkResolutionRetry resolutionRetry;
         while (closed_ == false) {
             try {
-                return conn_->runPy(script, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal, withTableSchema, seqNo, arrayVectorToColumns);
+                py::object result = conn_->runPy(script, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal, withTableSchema, seqNo, arrayVectorToColumns, compression);
+                if (resolutionRetry.rounds() > 0)
+                    resolutionRetry.logSucceeded(conn_.get());
+                return result;
             } catch (TagResponse &e) {
                 py::gil_scoped_release release;
                 if (extractRefId(e.what()) == "S04009") {
                     throw;
+                }
+                if (e.getTagType() == TagType::TT_ChunkResolutionException) {
+                    if (resolutionRetry.rounds() == 0)
+                        resolutionRetry.logStarted(conn_.get(), e.rawMsg());
+                    if (!resolutionRetry.wait(closed_)) {
+                        resolutionRetry.logStopped(conn_.get(),
+                                                   closed_ ? "connection closed" : "recovery window reached", e.rawMsg());
+                        throw;
+                    }
+                    resolutionRetry.addRound();
+                    if (seqNo > 0) seqNo = -seqNo;
+                    continue;
                 }
                 std::string host;
                 int port = 0;
@@ -621,22 +723,39 @@ py::object DBConnection::runPy(
                 }
             }
         }
-        return py::none();
+        throw RuntimeException("Connection closed during request execution.");
     } else {
-        return conn_->runPy(script, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal, withTableSchema, 0, arrayVectorToColumns);
+        return conn_->runPy(script, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal, withTableSchema, 0, arrayVectorToColumns, compression);
     }
 }
 
-ConstantSP DBConnection::run(const string& funcName, vector<dolphindb::ConstantSP>& args, int priority, int parallelism, int fetchSize, bool clearMemory) {
+ConstantSP DBConnection::run(const string& funcName, vector<dolphindb::ConstantSP>& args, int priority, int parallelism, int fetchSize, bool clearMemory,
+                             REQUEST_COMPRESSION compression) {
     if (nodes_.empty() == false) {
 		long seqNo = nextSeqNo();
+        ChunkResolutionRetry resolutionRetry;
         while (closed_ == false) {
 			try {
-				return conn_->run(funcName, args, priority, parallelism, fetchSize, clearMemory, seqNo);
+				ConstantSP result = conn_->run(funcName, args, priority, parallelism, fetchSize, clearMemory, seqNo, compression);
+                if (resolutionRetry.rounds() > 0)
+                    resolutionRetry.logSucceeded(conn_.get());
+                return result;
 			}
 			catch (TagResponse& e) {
                 if (extractRefId(e.what()) == "S04009") {
                     throw;
+                }
+                if (e.getTagType() == TagType::TT_ChunkResolutionException) {
+                    if (resolutionRetry.rounds() == 0)
+                        resolutionRetry.logStarted(conn_.get(), e.rawMsg());
+                    if (!resolutionRetry.wait(closed_)) {
+                        resolutionRetry.logStopped(conn_.get(),
+                                                   closed_ ? "connection closed" : "recovery window reached", e.rawMsg());
+                        throw;
+                    }
+                    resolutionRetry.addRound();
+                    if (seqNo > 0) seqNo = -seqNo;
+                    continue;
                 }
 				string host;
 				int port = 0;
@@ -671,25 +790,42 @@ ConstantSP DBConnection::run(const string& funcName, vector<dolphindb::ConstantS
             }
 		}
     } else {
-        return conn_->run(funcName, args, priority, parallelism, fetchSize, clearMemory);
+        return conn_->run(funcName, args, priority, parallelism, fetchSize, clearMemory, 0, compression);
     }
-    return NULL;
+    throw RuntimeException("Connection closed during request execution.");
 }
 
 py::object DBConnection::runPy(
     const string &funcName, vector<ConstantSP> &args, int priority, int parallelism,
     int fetchSize, bool clearMemory, bool pickleTableToList, bool disableDecimal, bool withTableSchema,
-    const converter::ArrayVectorToColumns &arrayVectorToColumns
+    const converter::ArrayVectorToColumns &arrayVectorToColumns,
+    REQUEST_COMPRESSION compression
 ) {
     if (nodes_.empty() == false) {
 		long seqNo = nextSeqNo();
+        ChunkResolutionRetry resolutionRetry;
         while (closed_ == false) {
             try {
-                return conn_->runPy(funcName, args, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal, withTableSchema, seqNo, arrayVectorToColumns);
+                py::object result = conn_->runPy(funcName, args, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal, withTableSchema, seqNo, arrayVectorToColumns, compression);
+                if (resolutionRetry.rounds() > 0)
+                    resolutionRetry.logSucceeded(conn_.get());
+                return result;
             } catch (TagResponse &e) {
                 py::gil_scoped_release release;
                 if (extractRefId(e.what()) == "S04009") {
                     throw;
+                }
+                if (e.getTagType() == TagType::TT_ChunkResolutionException) {
+                    if (resolutionRetry.rounds() == 0)
+                        resolutionRetry.logStarted(conn_.get(), e.rawMsg());
+                    if (!resolutionRetry.wait(closed_)) {
+                        resolutionRetry.logStopped(conn_.get(),
+                                                   closed_ ? "connection closed" : "recovery window reached", e.rawMsg());
+                        throw;
+                    }
+                    resolutionRetry.addRound();
+                    if (seqNo > 0) seqNo = -seqNo;
+                    continue;
                 }
                 string host;
                 int port = 0;
@@ -722,9 +858,9 @@ py::object DBConnection::runPy(
                 }
             }
         }
-        return py::none();
+        throw RuntimeException("Connection closed during request execution.");
     } else {
-        return conn_->runPy(funcName, args, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal, withTableSchema, 0, arrayVectorToColumns);
+        return conn_->runPy(funcName, args, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal, withTableSchema, 0, arrayVectorToColumns, compression);
     }
 }
 
@@ -732,16 +868,36 @@ py::object DBConnection::runPy(
     const string &funcName, vector<RequestArgument> &args, int priority, int parallelism,
     int fetchSize, bool clearMemory, REQUEST_FORMAT requestFormat,
     bool pickleTableToList, bool disableDecimal, bool withTableSchema,
-    const converter::ArrayVectorToColumns &arrayVectorToColumns
+    const converter::ArrayVectorToColumns &arrayVectorToColumns,
+    REQUEST_COMPRESSION compression
 ) {
     if (nodes_.empty() == false) {
 		long seqNo = nextSeqNo();
+        ChunkResolutionRetry resolutionRetry;
         while (closed_ == false) {
             try {
-                return conn_->runPy(funcName, args, priority, parallelism, fetchSize, clearMemory,
-                                    requestFormat, pickleTableToList, disableDecimal, withTableSchema, seqNo, arrayVectorToColumns);
+                py::object result = conn_->runPy(funcName, args, priority, parallelism, fetchSize, clearMemory,
+                                    requestFormat, pickleTableToList, disableDecimal, withTableSchema, seqNo, arrayVectorToColumns, compression);
+                if (resolutionRetry.rounds() > 0)
+                    resolutionRetry.logSucceeded(conn_.get());
+                return result;
             } catch (TagResponse &e) {
                 py::gil_scoped_release release;
+                if (extractRefId(e.what()) == "S04009") {
+                    throw;
+                }
+                if (e.getTagType() == TagType::TT_ChunkResolutionException) {
+                    if (resolutionRetry.rounds() == 0)
+                        resolutionRetry.logStarted(conn_.get(), e.rawMsg());
+                    if (!resolutionRetry.wait(closed_)) {
+                        resolutionRetry.logStopped(conn_.get(),
+                                                   closed_ ? "connection closed" : "recovery window reached", e.rawMsg());
+                        throw;
+                    }
+                    resolutionRetry.addRound();
+                    if (seqNo > 0) seqNo = -seqNo;
+                    continue;
+                }
                 string host;
                 int port = 0;
                 if (connected()) {
@@ -765,10 +921,10 @@ py::object DBConnection::runPy(
                 switchDataNode("", 0);
             }
         }
-        return py::none();
+        throw RuntimeException("Connection closed during request execution.");
     } else {
         return conn_->runPy(funcName, args, priority, parallelism, fetchSize, clearMemory,
-                            requestFormat, pickleTableToList, disableDecimal, withTableSchema, 0, arrayVectorToColumns);
+                            requestFormat, pickleTableToList, disableDecimal, withTableSchema, 0, arrayVectorToColumns, compression);
     }
 }
 
@@ -1044,24 +1200,26 @@ void DBConnectionPool::run(const string& functionName, const vector<ConstantSP>&
     pool_->run(functionName, args, identity, priority, parallelism, fetchSize, clearMemory);
 }
 
-void DBConnectionPool::runPy(const string& script, int identity, int priority, int parallelism, int fetchSize, bool clearMemory, bool pickleTableToList, bool disableDecimal){
+void DBConnectionPool::runPy(const string& script, int identity, int priority, int parallelism, int fetchSize, bool clearMemory, bool pickleTableToList, bool disableDecimal,
+                             REQUEST_COMPRESSION compression){
     if(identity < 0)
         throw RuntimeException("Invalid identity: " + std::to_string(identity) + ". Identity must be a non-negative integer.");
-    pool_->runPy(script, identity, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal);
+    pool_->runPy(script, identity, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal, compression);
 }
 
-void DBConnectionPool::runPy(const string& functionName, const vector<ConstantSP>& args, int identity, int priority, int parallelism, int fetchSize, bool clearMemory, bool pickleTableToList, bool disableDecimal){
+void DBConnectionPool::runPy(const string& functionName, const vector<ConstantSP>& args, int identity, int priority, int parallelism, int fetchSize, bool clearMemory, bool pickleTableToList, bool disableDecimal,
+                             REQUEST_COMPRESSION compression){
     if(identity < 0)
         throw RuntimeException("Invalid identity: " + std::to_string(identity) + ". Identity must be a non-negative integer.");
-    pool_->runPy(functionName, args, identity, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal);
+    pool_->runPy(functionName, args, identity, priority, parallelism, fetchSize, clearMemory, pickleTableToList, disableDecimal, compression);
 }
 
 void DBConnectionPool::runPy(const string& functionName, const vector<RequestArgument>& args, int identity, int priority,
                              int parallelism, int fetchSize, bool clearMemory, REQUEST_FORMAT requestFormat,
-                             bool pickleTableToList, bool disableDecimal){
+                             bool pickleTableToList, bool disableDecimal, REQUEST_COMPRESSION compression){
     if(identity < 0)
         throw RuntimeException("Invalid identity: " + std::to_string(identity) + ". Identity must be a non-negative integer.");
-    pool_->runPy(functionName, args, identity, priority, parallelism, fetchSize, clearMemory, requestFormat, pickleTableToList, disableDecimal);
+    pool_->runPy(functionName, args, identity, priority, parallelism, fetchSize, clearMemory, requestFormat, pickleTableToList, disableDecimal, compression);
 }
 
 bool DBConnectionPool::isFinished(int identity){

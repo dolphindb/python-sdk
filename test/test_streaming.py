@@ -16,7 +16,7 @@ from basic_testing.utils import equalPlus
 from setup.settings import HOST, PORT, USER, PASSWD, HOST_CLUSTER, PORT_DNODE1, USER_CLUSTER, PASSWD_CLUSTER, \
     HA_STREAM_GROUP_ID, PORT_CNODE1, PORT_DNODE2, PORT_DNODE3
 from basic_testing.prepare import PANDAS_VERSION
-
+import time
 
 class TestSubscribeInfo(object):
 
@@ -2389,3 +2389,61 @@ class TestHaStreaming(object):
         assert conn_follower.exec(f"each(eqObj, {func_name}.values(), {func_name}_result.values()).all()")
         client.unsubscribe(subscribe_info=topic)
         conn_follower.exec(f"dropStreamTable(\"{func_name}\")")
+
+    def test_threaded_client_callback(self):
+        func_name = inspect.currentframe().f_code.co_name
+        conn = ddb.Session(host=HOST, port=PORT, userid=USER, password=PASSWD)
+
+        conn.run(f"""
+             subscribers = select * from getStreamingStat().pubTables where tableName=`{func_name};
+             for(subscriber in subscribers){{
+                 ip_port = subscriber.subscriber.split(":");
+                 stopPublishTable(ip_port[0],int(ip_port[1]),subscriber.tableName,subscriber.actions);
+             }}
+             try{{dropStreamTable(`{func_name})}}catch(ex){{}}
+             share streamTable(1..3 as id) as {func_name}
+         """)
+
+        events = []
+
+        def cb(state, info, err):
+            events.append(getattr(state, "name", str(state)))
+            return True
+
+        client = ThreadedClient(config=ThreadedStreamingClientConfig(port=0, callback=cb))
+
+        try:
+            topic = client.subscribe(
+                host=HOST, port=PORT, handler=print,
+                table_name=func_name, userid=USER, password=PASSWD
+            )
+
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if "Connected" in events:
+                    break
+                time.sleep(0.2)
+
+            assert "Connected" in events, "ThreadedClient 构造器传入的 callback 未收到 Connected 事件"
+
+            conn.run(f"""
+                 subscribers = select * from getStreamingStat().pubTables where tableName=`{func_name};
+                 for(subscriber in subscribers){{
+                     ip_port = subscriber.subscriber.split(":");
+                     stopPublishTable(ip_port[0],int(ip_port[1]),subscriber.tableName,subscriber.actions);
+                 }}
+             """)
+
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if "Disconnected" in events or "Resubscribing" in events:
+                    break
+                time.sleep(0.2)
+
+            assert "Disconnected" in events or "Resubscribing" in events, "ThreadedClient 构造器 callback 未收到断开事件"
+
+        finally:
+            try:
+                client.unsubscribe(subscribe_info=topic)
+            except Exception:
+                pass

@@ -25,6 +25,17 @@ from setup.settings import HOST, PORT, USER, PASSWD, HOST_CLUSTER, PORT_DNODE1, 
     PORT_CONTROLLER, PORT_DNODE2, PORT_DNODE3
 
 
+def wait_for_rows(df, count, timeout=90, interval=0.5):
+    deadline = time.time() + timeout
+    while len(df) < count:
+        if time.time() >= deadline:
+            raise AssertionError(
+                f"timed out after {timeout}s waiting for {count} rows, "
+                f"got {len(df)}; subscription failover did not deliver data"
+            )
+        sleep(interval)
+
+
 class ResubscribeRecorder(Sink):
     def __init__(self, keyword="Failed to resubscribe"):
         self.name_ = f"apy2063_resubscribe_recorder_{id(self)}"
@@ -109,6 +120,14 @@ def streamDSgethandler(df1, df2, counter):
 def getListenPort():
     return random.randint(30001, 39999)
 
+def _require_auth_user(admin_conn):
+    """旧版本 getStreamingStat().pubTables 没有 authUser 列时跳过用例"""
+    df = admin_conn.run("getStreamingStat().pubTables")
+    if "authUser" not in list(df.columns):
+        pytest.skip(
+            "被测 server 的 getStreamingStat().pubTables 尚无 authUser 列；当前列: %r"
+            % (list(df.columns),)
+        )
 
 class TestSubscribe:
     conn = ddb.session(HOST, PORT, USER, PASSWD)
@@ -1531,11 +1550,7 @@ class TestSubscribe:
         df = pd.DataFrame(columns=['a', 'b'])
 
         def wait_until(count):
-            while True:
-                if len(df) < count:
-                    sleep(0.5)
-                else:
-                    break
+            wait_for_rows(df, count)
 
         conn.subscribe(HOST_CLUSTER, PORT_DNODE1, handler(df), func_name, "test", resub=True,
                        backupSites=[f"{HOST_CLUSTER}:{PORT_DNODE2}", f"{HOST_CLUSTER}:{PORT_DNODE3}"],
@@ -1614,11 +1629,7 @@ class TestSubscribe:
         df = pd.DataFrame(columns=['a', 'b'])
 
         def wait_until(count):
-            while True:
-                if len(df) < count:
-                    sleep(0.5)
-                else:
-                    break
+            wait_for_rows(df, count)
 
         conn.subscribe(HOST_CLUSTER, PORT_DNODE1, handler(df), func_name, "test", resub=True,
                        backupSites=[f"{HOST_CLUSTER}:{PORT_DNODE2}", f"{HOST_CLUSTER}:{PORT_DNODE3}"],
@@ -1688,11 +1699,7 @@ class TestSubscribe:
             return inner
 
         def wait_until(count):
-            while True:
-                if len(df) < count:
-                    sleep(0.5)
-                else:
-                    break
+            wait_for_rows(df, count)
 
         df = pd.DataFrame(columns=['a', 'b'])
         try:
@@ -2013,3 +2020,149 @@ print(json.dumps(records))
 
         finally:
             conn.close()
+
+    def test_subscribe_admin_getStreamingStat_pubTables(self):
+        table = "Trades"
+        action = "test_subscribe_admin_getStreamingStat_pubTables"
+        admin_conn = ddb.Session(HOST, PORT, USER, PASSWD)
+        sub_conn = ddb.Session(HOST, PORT, USER, PASSWD)
+        try:
+            _require_auth_user(admin_conn)
+            admin_conn.run(
+                "st1 = streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE])\n"
+                "share(st1, `Trades)\n"
+                "setStreamTableFilterColumn(objByName(`Trades), `tag)"
+            )
+            filter1 = admin_conn.run("1..100000")
+            sub_conn.enableStreaming()
+            sub_conn.subscribe(HOST, PORT, lambda msg: None, table, action,
+                               filter=filter1, userName=USER, password=PASSWD)
+
+            re = admin_conn.run(
+                'select tableName, subscriber, actions, authUser '
+                'from getStreamingStat().pubTables where actions = "%s"' % action
+            )
+            assert re["authUser"][0] == USER
+
+            sub_conn.unsubscribe(HOST, PORT, table, action)
+        finally:
+            admin_conn.run('try{dropStreamTable(`Trades)}catch(ex){}')
+            sub_conn.close()
+            admin_conn.close()
+
+    def test_subscribe_other_user_getStreamingStat_pubTables(self):
+        table = "Trades"
+        action = "test_subscribe_other_user_getStreamingStat_pubTables"
+        user = "test1"
+        password = "123456"
+        admin_conn = ddb.Session(HOST, PORT, USER, PASSWD)
+        sub_conn = None
+        try:
+            _require_auth_user(admin_conn)
+            admin_conn.run(
+                "st1 = streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE])\n"
+                "share(st1, `Trades)\n"
+                "setStreamTableFilterColumn(objByName(`Trades), `tag)"
+            )
+            if admin_conn.run('getUserList().find("%s")' % user) == -1:
+                admin_conn.run('createUser("%s", "%s")' % (user, password))
+
+            filter1 = admin_conn.run("1..100000")
+            sub_conn = ddb.Session(HOST, PORT, user, password)
+            sub_conn.enableStreaming()
+            sub_conn.subscribe(HOST, PORT, lambda msg: None, table, action,
+                               filter=filter1, userName=user, password=password)
+
+            re = admin_conn.run(
+                'select tableName, subscriber, actions, authUser '
+                'from getStreamingStat().pubTables where actions = "%s"' % action
+            )
+            assert re["authUser"][0] == user
+
+            sub_conn.unsubscribe(HOST, PORT, table, action)
+        finally:
+            admin_conn.run('try{dropStreamTable(`Trades)}catch(ex){}')
+            if sub_conn is not None:
+                sub_conn.close()
+            admin_conn.close()
+
+    def test_subscribe_user_authMode_scram_getStreamingStat_pubTables(self):
+        table = "Trades"
+        action = "test_subscribe_user_authMode_scram_getStreamingStat_pubTables"
+        user = "scramUser"
+        password = "123456"
+        admin_conn = ddb.Session(HOST, PORT, USER, PASSWD)
+        sub_conn = None
+        try:
+            _require_auth_user(admin_conn)
+            if admin_conn.run('getUserList().find("%s")' % user) == -1:
+                admin_conn.run('createUser("%s", "%s", authMode="scram")' % (user, password))
+
+            admin_conn.run(
+                "st1 = streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE])\n"
+                "share(st1, `Trades)\n"
+                "setStreamTableFilterColumn(objByName(`Trades), `tag)"
+            )
+            filter1 = admin_conn.run("1..100000")
+            sub_conn = ddb.Session(HOST, PORT, user, password)
+            sub_conn.enableStreaming()
+            sub_conn.subscribe(HOST, PORT, lambda msg: None, table, action,
+                               filter=filter1, userName=user, password=password)
+
+            re = admin_conn.run(
+                'select tableName, subscriber, actions, authUser '
+                'from getStreamingStat().pubTables where actions = "%s"' % action
+            )
+            assert re["authUser"][0] == user
+
+            sub_conn.unsubscribe(HOST, PORT, table, action)
+        finally:
+            admin_conn.run('try{dropStreamTable(`Trades)}catch(ex){}')
+            if sub_conn is not None:
+                sub_conn.close()
+            admin_conn.close()
+
+    def test_subscribe_many_user_getStreamingStat_pubTables(self):
+        table = "Trades"
+        actions = [
+            "test_subscribe_other_user_pubTables1",
+            "test_subscribe_other_user_pubTables2",
+            "test_subscribe_other_user_pubTables3",
+        ]
+        users = ["test1", "test2", "test3"]
+        password = "123456"
+        admin_conn = ddb.Session(HOST, PORT, USER, PASSWD)
+        sub_conns = []
+        try:
+            _require_auth_user(admin_conn)
+            admin_conn.run(
+                "st1 = streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE])\n"
+                "share(st1, `Trades)\n"
+                "setStreamTableFilterColumn(objByName(`Trades), `tag)"
+            )
+            for u in users:
+                if admin_conn.run('getUserList().find("%s")' % u) == -1:
+                    admin_conn.run('createUser("%s", "%s")' % (u, password))
+
+            filter1 = admin_conn.run("1..100000")
+            for u, a in zip(users, actions):
+                c = ddb.Session(HOST, PORT, u, password)
+                c.enableStreaming()
+                c.subscribe(HOST, PORT, lambda msg: None, table, a,
+                            filter=filter1, userName=u, password=password)
+                sub_conns.append((c, a))
+
+            re = admin_conn.run(
+                'select tableName, subscriber, actions, authUser '
+                'from getStreamingStat().pubTables '
+                'where actions in ["%s","%s","%s"]' % tuple(actions)
+            )
+            assert re["authUser"].tolist() == users
+
+            for c, a in sub_conns:
+                c.unsubscribe(HOST, PORT, table, a)
+        finally:
+            admin_conn.run('try{dropStreamTable(`Trades)}catch(ex){}')
+            for c, _ in sub_conns:
+                c.close()
+            admin_conn.close()

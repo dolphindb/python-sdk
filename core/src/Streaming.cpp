@@ -8,6 +8,7 @@
 #include "ScalarImp.h"
 #include "Logger.h"
 #include "DolphinDB.h"
+#include <atomic>
 #include <chrono>
 #include <list>
 #include <map>
@@ -419,12 +420,27 @@ class StreamingClientImpl {
 	class ActivePublisher {
 	public:
 		ActivePublisher(std::shared_ptr<DBConnection> conn) : conn_(conn) {}
+		ActivePublisher(std::shared_ptr<DBConnection> conn, string topic, string subKey, uint64_t connGen)
+			: conn_(conn), topic_(std::move(topic)), subKey_(std::move(subKey)), connGen_(connGen) {}
 		~ActivePublisher() {}
 		DataInputStreamSP getDataInputStream(){ return conn_->getDataInputStream();}
+		void close() {
+			if (conn_) {
+				conn_->close();
+			}
+		}
+		// Identity of the single subscription this connection carries in active
+		// mode, snapshot at connect time. Empty for legacy implicit publishers.
+		const string &topic() const { return topic_; }
+		const string &subKey() const { return subKey_; }
+		uint64_t connGen() const { return connGen_; }
 	private:
 		enum SubscriberRPCType { RPC_OK, RPC_START, RPC_END };
 		enum SubscriberFromType { FROM_DDB, FROM_API };
 		std::shared_ptr<DBConnection> conn_;
+		string topic_;
+		string subKey_;
+		uint64_t connGen_ = 0;
 	};
 	typedef SmartPointer<ActivePublisher> ActivePublisherSP;
 	struct SocketThread {
@@ -511,7 +527,7 @@ public:
 		DLOG("exit done.");
 	}
 	inline bool isExit() {
-		return exit_;
+		return exit_.load();
 	}
 	SubscribeInfo subscribeInternal(const string &host, int port, const string &tableName,
                                     const string &actionName = DEFAULT_ACTION_NAME, int64_t offset = -1,
@@ -522,11 +538,37 @@ public:
 									const std::vector<std::string> &backupSites = std::vector<std::string>(),
 									bool isEvent = false,
 									int resubTimeout = 100, bool subOnce = false);
-    string subscribeInternal(DBConnection &conn, SubscribeInfo &info);
+    string subscribeInternal(DBConnection &conn, SubscribeInfo &info, ActivePublisherSP &publisherOut);
     void insertMeta(SubscribeInfo &info, const string &topic);
     bool delMeta(const string &topic, bool exitFlag);
     void unsubscribeInternal(const string &host, int port, const string &tableName,
                              const string &actionName = DEFAULT_ACTION_NAME);
+	void setStateCallback(SubscribeStateCallback callback) {
+		LockGuard<Mutex> guard(&callbackMutex_);
+		stateCallback_ = std::move(callback);
+	}
+	void setDeferInitialConnect(bool defer) {
+		deferInitialConnect_ = defer;
+	}
+	void completeInitialConnect(const string &subKey);
+	// Local zero-RPC status queries backed by subStatuses_.
+	SubscribeStatusRecord getSubscriptionStatus(const string &subKey) {
+		LockGuard<Mutex> guard(&statusMutex_);
+		auto it = subStatuses_.find(subKey);
+		if (it == subStatuses_.end()) {
+			throw RuntimeException("subscription " + subKey + " not exists");
+		}
+		return it->second;
+	}
+	std::vector<SubscribeStatusRecord> getSubscriptionStatuses() {
+		LockGuard<Mutex> guard(&statusMutex_);
+		std::vector<SubscribeStatusRecord> ret;
+		ret.reserve(subStatuses_.size());
+		for (const auto &kv : subStatuses_) {
+			ret.push_back(kv.second);
+		}
+		return ret;
+	}
 	void addHandleThread(const MessageQueueSP& queue, const ThreadSP &thread) {
 		topicSubInfos_.op([&](unordered_map<string, SubscribeInfo>& mp) {
 			for (auto &one : mp) {
@@ -586,6 +628,40 @@ private:
     void parseMessage(DataInputStreamSP in, ActivePublisherSP publisher);
 	void sendPublishRequest(DBConnection &conn, SubscribeInfo &info);
     void reconnect();
+
+	// State machine helpers. Lock discipline: invokeStateCallback must never be
+	// called while holding any internal lock (readyMutex_, any Hashmap lock,
+	// mtx_, statusMutex_, callbackMutex_).
+	bool invokeStateCallback(SubscribeState state, const SubscribeInfo &info, const std::string &error);
+	static SubscribeStateInfo makeStateInfo(const SubscribeInfo &info);
+	bool isSubGenActive(const string &subKey, uint64_t subGen);
+	void updateStatusRecord(const SubscribeInfo &info, SubscribeState state, const std::string &lastError,
+	                        bool resetAttempts, bool bumpAttempt, bool createIfMissing = false);
+	bool readStatusRecord(const string &subKey, SubscribeStatusRecord &out);
+	void removeStatusRecord(const string &subKey);
+	// Abort further resubscription: drop retry-queue entries, pin resub=false and
+	// settle the status at Disconnected keeping lastError.
+	void abortResubscribe(const string &subKey, const string &topic, uint64_t subGen);
+	// Post-handshake connect finalization: fire the Connected callback without
+	// any lock held, then (active mode only) hand the publisher to the daemon
+	// unless the subscription was cancelled or superseded meanwhile.
+	void finishConnect(SubscribeInfo &info, const string &topic, const ActivePublisherSP &publisher);
+	// One resubscription cycle for a topicReconn_ entry. Returns true if the
+	// subscription was re-established (or no longer needs retry).
+	bool attemptTopicReconnect(const string &topic, SubscribeInfo info);
+	// One lock-free initResub_ item processing: retries, cancellation checks
+	// and write-back. Takes ownership of the pending entry.
+	void processInitResubOne(std::pair<SubscribeInfo, long long> pending);
+	void writeBackInitResub(SubscribeInfo &&info);
+	// One attempt inside a resubscription cycle: control-plane connect, topic
+	// handshake, metadata registration, then lock-free Connected finalization.
+	// If the subscription generation is no longer active when the RPC completes,
+	// no metadata is written, the fresh connection is closed, cancelledOut is
+	// set and an empty string is returned. When deferFinish is true, finishConnect
+	// is deferred until completeInitialConnect(info.subKey).
+	string doConnectOnce(SubscribeInfo &info, const string &connHost, int connPort,
+	                     const string &oldTopic = "", bool deferFinish = false,
+	                     bool *cancelledOut = nullptr);
 	static bool initSocket(const SocketSP &socket) {
 		if (socket.isNull())
 			return false;
@@ -723,18 +799,361 @@ private:
     Hashmap<string, pair<long long, long long>> topicReconn_;
 	BlockingQueue<ActivePublisherSP> publishers_;
     Mutex mtx_;
+    struct PendingConnect {
+        string topic;
+        SubscribeInfo info;
+        ActivePublisherSP publisher;
+    };
     std::queue<std::pair<SubscribeInfo, long long>> initResub_; // subscription, last failed attempt (ms)
-	bool exit_;
+	std::atomic<bool> exit_{false};
 	Mutex readyMutex_;
     std::list<HAStreamTableInfo> haStreamTableInfo_;
     bool isInitialized_;
-    std::map<std::string, std::string> topics_;     //ID -> current topic
+    std::map<std::string, std::string> topics_;     //ID -> current topic, guarded by statusMutex_
+    Mutex statusMutex_;
+    std::unordered_map<string, SubscribeStatusRecord> subStatuses_;  // subKey -> record, guarded by statusMutex_
+    std::unordered_map<string, uint64_t> activeSubGen_;  // subKey -> active subGen, guarded by statusMutex_
+    std::unordered_map<string, PendingConnect> pendingConnects_;  // subKey -> deferred finishConnect, guarded by statusMutex_
+    Mutex callbackMutex_;
+    SubscribeStateCallback stateCallback_;  // guarded by callbackMutex_
+    bool deferInitialConnect_ = false;
+    std::atomic<uint64_t> nextConnGen_{1};
+    std::atomic<uint64_t> nextSubGen_{1};
 #ifdef WINDOWS
     static bool WSAStarted_;
     static void WSAStart();
 #endif
 };
 
+
+SubscribeStateInfo StreamingClientImpl::makeStateInfo(const SubscribeInfo &info) {
+    if (!info.origInfo.tableName.empty()) {
+        return info.origInfo;
+    }
+    return SubscribeStateInfo{info.host, info.port, info.tableName, info.actionName};
+}
+
+bool StreamingClientImpl::isSubGenActive(const string &subKey, uint64_t subGen) {
+    if (subKey.empty() || subGen == 0) {
+        return false;
+    }
+    LockGuard<Mutex> guard(&statusMutex_);
+    auto it = activeSubGen_.find(subKey);
+    return it != activeSubGen_.end() && it->second == subGen;
+}
+
+bool StreamingClientImpl::invokeStateCallback(SubscribeState state, const SubscribeInfo &info, const std::string &error) {
+    SubscribeStateCallback cb;
+    {
+        LockGuard<Mutex> guard(&callbackMutex_);
+        cb = stateCallback_;
+    }
+    if (!cb) {
+        return true;
+    }
+    try {
+        return cb(state, makeStateInfo(info), error);
+    } catch (const std::exception &e) {
+        LOG_ERR("subscribe state callback threw exception: ", e.what());
+    } catch (...) {
+        LOG_ERR("subscribe state callback threw unknown exception");
+    }
+    return true;
+}
+
+void StreamingClientImpl::updateStatusRecord(const SubscribeInfo &info, SubscribeState state, const std::string &lastError,
+                                             bool resetAttempts, bool bumpAttempt, bool createIfMissing) {
+    if (info.subKey.empty()) {
+        return;
+    }
+    LockGuard<Mutex> guard(&statusMutex_);
+    auto genIt = activeSubGen_.find(info.subKey);
+    if (genIt == activeSubGen_.end() || genIt->second != info.subGen) {
+        return;
+    }
+    auto it = subStatuses_.find(info.subKey);
+    if (it == subStatuses_.end()) {
+        if (!createIfMissing) {
+            return;
+        }
+        auto &rec = subStatuses_[info.subKey];
+        rec.info = makeStateInfo(info);
+        rec.state = state;
+        rec.lastError = lastError;
+        if (resetAttempts) {
+            rec.reconnectAttempts = 0;
+        }
+        if (bumpAttempt) {
+            rec.reconnectAttempts += 1;
+        }
+        return;
+    }
+    it->second.info = makeStateInfo(info);
+    it->second.state = state;
+    it->second.lastError = lastError;
+    if (resetAttempts) {
+        it->second.reconnectAttempts = 0;
+    }
+    if (bumpAttempt) {
+        it->second.reconnectAttempts += 1;
+    }
+}
+
+bool StreamingClientImpl::readStatusRecord(const string &subKey, SubscribeStatusRecord &out) {
+    LockGuard<Mutex> guard(&statusMutex_);
+    auto it = subStatuses_.find(subKey);
+    if (it == subStatuses_.end()) {
+        return false;
+    }
+    out = it->second;
+    return true;
+}
+
+void StreamingClientImpl::removeStatusRecord(const string &subKey) {
+    if (subKey.empty()) {
+        return;
+    }
+    LockGuard<Mutex> guard(&statusMutex_);
+    subStatuses_.erase(subKey);
+}
+
+void StreamingClientImpl::abortResubscribe(const string &subKey, const string &topic, uint64_t subGen) {
+    topicReconn_.erase(topic);
+    topicSubInfos_.op([&](unordered_map<string, SubscribeInfo> &mp) {
+        auto it = mp.find(topic);
+        if (it != mp.end() && it->second.subGen == subGen) {
+            it->second.resub = false;
+        }
+    });
+    if (!subKey.empty()) {
+        LockGuard<Mutex> guard(&statusMutex_);
+        auto genIt = activeSubGen_.find(subKey);
+        if (genIt == activeSubGen_.end() || genIt->second != subGen) {
+            return;
+        }
+        auto it = subStatuses_.find(subKey);
+        if (it != subStatuses_.end()) {
+            it->second.state = SubscribeState::Disconnected;
+        }
+    }
+}
+
+void StreamingClientImpl::finishConnect(SubscribeInfo &info, const string &topic, const ActivePublisherSP &publisher) {
+    // No internal lock may be held here: the user callback is free to call
+    // subscribe/unsubscribe/status methods.
+    invokeStateCallback(SubscribeState::Connected, info, "");
+    if (publisher.isNull()) {
+        return;
+    }
+    // Hand the publisher to the daemon only if the subscription is still the
+    // current generation; the callback above may have unsubscribed it, and a
+    // concurrent unsubscribe/resubscribe may have superseded it.
+    bool usable = false;
+    if (!isExit()) {
+        SubscribeInfo cur;
+        if (topicSubInfos_.find(topic, cur) && cur.connGen == publisher->connGen()) {
+            usable = true;
+        }
+    }
+    if (usable) {
+        publishers_.push(publisher);
+    } else {
+        publisher->close();
+    }
+}
+
+void StreamingClientImpl::completeInitialConnect(const string &subKey) {
+    PendingConnect pending;
+    {
+        LockGuard<Mutex> guard(&statusMutex_);
+        auto it = pendingConnects_.find(subKey);
+        if (it == pendingConnects_.end()) {
+            return;
+        }
+        pending = std::move(it->second);
+        pendingConnects_.erase(it);
+    }
+    if (!isExit() && isSubGenActive(pending.info.subKey, pending.info.subGen)) {
+        finishConnect(pending.info, pending.topic, pending.publisher);
+    } else if (!pending.publisher.isNull()) {
+        pending.publisher->close();
+    }
+}
+
+string StreamingClientImpl::doConnectOnce(SubscribeInfo &info, const string &connHost, int connPort,
+                                          const string &oldTopic, bool deferFinish, bool *cancelledOut) {
+    // Caller must not hold any lock: the RPC may block up to the control-plane
+    // timeout. readyMutex_ is taken only for the short metadata mutation.
+    // The control-plane connection uses connHost/connPort (which may have been
+    // redirected by NotLeader/HA-site switching), while the streaming data
+    // connection inside subscribeInternal keeps using info.host/info.port,
+    // mirroring the pre-refactor behavior.
+    if (cancelledOut) {
+        *cancelledOut = false;
+    }
+    DBConnection conn = buildConn(connHost, connPort);
+    ActivePublisherSP publisher;
+    string newTopic;
+    bool cancelled = false;
+    {
+        LockGuard<Mutex> lock(&readyMutex_);
+        newTopic = subscribeInternal(conn, info, publisher);
+        cancelled = isExit() || !isSubGenActive(info.subKey, info.subGen);
+        if (!cancelled) {
+            if (!oldTopic.empty() && oldTopic != newTopic && oldTopic != info.ID) {
+                delMeta(oldTopic, false);
+            }
+            insertMeta(info, newTopic);
+            if (deferFinish) {
+                LockGuard<Mutex> guard(&statusMutex_);
+                pendingConnects_[info.subKey] = PendingConnect{newTopic, info, publisher};
+            }
+        }
+    }
+    if (cancelled) {
+        // Unsubscribed while the RPC was in flight: drop the freshly built
+        // connection instead of registering or parsing it.
+        if (!publisher.isNull()) {
+            publisher->close();
+        }
+        if (cancelledOut) {
+            *cancelledOut = true;
+        }
+        return "";
+    }
+    if (!deferFinish) {
+        finishConnect(info, newTopic, publisher);
+    }
+    return newTopic;
+}
+
+bool StreamingClientImpl::attemptTopicReconnect(const string &topic, SubscribeInfo info) {
+    // Single resubscription cycle for one topicReconn_ entry. Handles both the
+    // plain single-node path (3 attempts on the same site) and the backupSites
+    // path (2 attempts per site, rotating). Returns true when reconnected or
+    // when retrying must stop for this cycle's subscription.
+    string host = info.host;
+    int port = info.port;
+    const bool useBackupSites = !info.availableSites.empty();
+    bool isReconnected = false;
+
+    if (useBackupSites && info.lastSiteIndex == -1) {
+        info.lastSiteIndex = info.currentSiteIndex;
+    }
+    int currentSiteIndex = info.currentSiteIndex;
+    const unsigned siteCount = useBackupSites ? static_cast<unsigned>(info.availableSites.size()) : 1;
+    const int attemptsPerSite = useBackupSites ? 2 : 3;
+
+    for (unsigned siteIt = 0; siteIt < siteCount && !isReconnected; ++siteIt) {
+        if (useBackupSites) {
+            info.currentSiteIndex = currentSiteIndex;
+            info.host = info.availableSites[info.currentSiteIndex].first;
+            info.port = info.availableSites[info.currentSiteIndex].second;
+            host = info.host;
+            port = info.port;
+            bool stillActive = false;
+            topicSubInfos_.op([&](unordered_map<string, SubscribeInfo> &mp) {
+                auto it = mp.find(topic);
+                if (it != mp.end() && it->second.subGen == info.subGen) {
+                    it->second.currentSiteIndex = info.currentSiteIndex;
+                    it->second.lastSiteIndex = info.lastSiteIndex;
+                    it->second.host = info.host;
+                    it->second.port = info.port;
+                    stillActive = true;
+                }
+            });
+            if (!stillActive) {
+                topicReconn_.erase(topic);
+                return true;
+            }
+        }
+        for (int j = 0; j < attemptsPerSite && !isReconnected; ++j) {
+            if (isExit() || !isSubGenActive(info.subKey, info.subGen)) {
+                topicReconn_.erase(topic);
+                return true;
+            }
+            // Intercept before every RPC attempt.
+            SubscribeStatusRecord before;
+            string lastErr;
+            if (readStatusRecord(info.subKey, before)) {
+                lastErr = before.lastError;
+            }
+            updateStatusRecord(info, SubscribeState::Resubscribing, lastErr, false, false);
+            if (!invokeStateCallback(SubscribeState::Resubscribing, info, lastErr)) {
+                abortResubscribe(info.subKey, topic, info.subGen);
+                return true;
+            }
+            try {
+                bool cancelled = false;
+                string newTopic = doConnectOnce(info, host, port, topic, false, &cancelled);
+                if (cancelled) {
+                    topicReconn_.erase(topic);
+                    return true;
+                }
+                // success bookkeeping
+                if (useBackupSites) {
+                    info.updateByReconnect(currentSiteIndex, topic);
+                    topicSubInfos_.op([&](unordered_map<string, SubscribeInfo> &mp) {
+                        auto it = mp.find(newTopic);
+                        if (it != mp.end() && it->second.subGen == info.subGen) {
+                            it->second.availableSites = info.availableSites;
+                            it->second.currentSiteIndex = info.currentSiteIndex;
+                            it->second.lastSiteIndex = info.lastSiteIndex;
+                        }
+                    });
+                    isReconnected = true;
+                }
+                topicReconn_.erase(topic);
+                return true;
+            } catch (exception &e) {
+                if (!useBackupSites && getNewLeader(e.what(), host, port)) {
+                    LOG_ERR("In reconnect: Got NotLeaderException, switch to leader node [", host, ":", port, "] for subscription");
+                    HAStreamTableInfo haInfo{info.host, info.port, info.tableName, info.actionName, host, port};
+                    haStreamTableInfo_.push_back(haInfo);
+                    info.host = host;
+                    info.port = port;
+                    continue;
+                }
+                if (!isSubGenActive(info.subKey, info.subGen)) {
+                    topicReconn_.erase(topic);
+                    return true;
+                }
+                if (useBackupSites) {
+                    LOG_ERR("Failed to resubscribe after disconnection. Exception:", e.what());
+                } else {
+                    std::string errMsg = std::string("failed to resubscribe, exception: ") + e.what();
+                    if (!info.haSites.empty()) {
+                        int k = rand() % info.haSites.size();
+                        host = info.haSites[k].first;
+                        port = info.haSites[k].second;
+                        errMsg += ", will retry site: " + host + ":" + std::to_string(port);
+                    }
+                    LOG_ERR(errMsg);
+                }
+                updateStatusRecord(info, SubscribeState::ResubscribeFailed, e.what(), false, true);
+                if (!invokeStateCallback(SubscribeState::ResubscribeFailed, info, e.what())) {
+                    abortResubscribe(info.subKey, topic, info.subGen);
+                    return true;
+                }
+            }
+        }
+        if (useBackupSites) {
+            currentSiteIndex = (currentSiteIndex + 1) % info.availableSites.size();
+        } else {
+            break;
+        }
+    }
+
+    if (useBackupSites && !isReconnected) {
+        topicSubInfos_.op([&](unordered_map<string, SubscribeInfo> &mp) {
+            auto it = mp.find(topic);
+            if (it != mp.end() && it->second.subGen == info.subGen) {
+                it->second.currentSiteIndex = 0;
+            }
+        });
+    }
+    return isReconnected;
+}
 
 void StreamingClientImpl::init(){
     if(isInitialized_){
@@ -808,194 +1227,76 @@ void StreamingClientImpl::reconnect() {
             return;
         }
 
+        // Phase 1: snapshot the retry queue. Only copying happens under the
+        // container lock; all callbacks and RPCs run lock-free below.
+        vector<pair<string, pair<long long, long long>>> reconnSnapshot;
         topicReconn_.op([&](unordered_map<string, pair<long long, long long>> &mp) {
             for (auto &p : mp) {
-                SubscribeInfo info;
-                if (!topicSubInfos_.find(p.first, info)) continue;
-                if (!info.resub) continue;
-                string topic = p.first;
-                string host = info.host;
-                int port = info.port;
-                string newTopic = topic;
-                bool isReconnected = false;
-
-                // reconn every info.resubTimeout ms
-                if (Util::getEpochTime() - p.second.first <= info.resubTimeout) continue;
-
-                if(info.availableSites.empty()){
-                    for (int i = 0; i < 3; ++i) {
-                        if (isExit()) {
-                            DLOG("reconnect exit by flag.");
-                            return;
-                        }
-                        DLOG("reconnect", host,"for", topic);
-                        try {
-                            auto conn = buildConn(host, port);
-                            LockGuard<Mutex> lock(&readyMutex_);
-                            newTopic = subscribeInternal(conn, info);
-                            if (newTopic != topic) {
-                                delMeta(topic, false);
-                                insertMeta(info, newTopic);
-                            }
-                            break;
-                        } catch (exception &e) {
-                            string msg = e.what();
-                            if (getNewLeader(e.what(), host, port)) {
-                                LOG_ERR("In reconnect: Got NotLeaderException, switch to leader node [", host, ":", port, "] for subscription");
-                                HAStreamTableInfo haInfo{info.host, info.port, info.tableName, info.actionName, host, port};
-                                haStreamTableInfo_.push_back(haInfo);
-                                info.host = host;
-                                info.port = port;
-                            } else {
-                                std::string errMsg = "#attempt=" + std::to_string(p.second.second++) + ", failed to resubscribe, exception: " + e.what();
-                                if (!info.haSites.empty()) {
-                                    int k = rand() % info.haSites.size();
-                                    host = info.haSites[k].first;
-                                    port = info.haSites[k].second;
-                                    errMsg += ", will retry site: " + host + ":" + std::to_string(port);
-                                }
-                                LOG_ERR(errMsg);
-                            }
-                        }
-                    }
-                }
-                else{
-                    // if current node needs to reconnect for the first time, it will be recorded
-                    if (info.lastSiteIndex == -1) {
-                        info.lastSiteIndex = info.currentSiteIndex;
-                    }
-
-                    // try every site twice
-                    int currentSiteIndex = info.currentSiteIndex;
-                    for (unsigned i = 0; i < info.availableSites.size() && !isReconnected; ++i) {
-                        // info.availableSites.size is not empty
-                        // init new currentSite
-                        info.currentSiteIndex = currentSiteIndex;
-                        info.host = info.availableSites[info.currentSiteIndex].first;
-                        info.port = info.availableSites[info.currentSiteIndex].second;
-                        host = info.host;
-                        port = info.port;
-                        topicSubInfos_.upsert(p.first, [&](SubscribeInfo &_info) { _info = info; }, info);
-
-                        // currentSite will be reconnected twice
-                        for (int j = 0; j < 2 && !isReconnected; ++ j) {
-                            if (isExit()) {
-                                DLOG("reconnect exit by flag.");
-                                return;
-                            }
-                            DLOG("reconnect", host,"for", topic);
-                            try {
-                                auto conn = buildConn(host, port);
-                                LockGuard<Mutex> lock(&readyMutex_);
-                                newTopic = subscribeInternal(conn, info);
-                                if (newTopic != topic) {
-                                    delMeta(topic, false);
-                                    insertMeta(info, newTopic);
-                                }
-
-                                // set status flag
-                                isReconnected = true;
-                                // update info data
-                                info.updateByReconnect(currentSiteIndex, topic);
-                                topicSubInfos_.upsert(newTopic, [&](SubscribeInfo &_info) { _info = info; }, info);
-                                break;
-                            } catch (exception &e) {
-                                string msg = e.what();
-                                if(!info.availableSites.empty()){
-                                    LOG_ERR("Failed to resubscribe after disconnection. #attempt=", p.second.second++, ". Exception:", e.what());
-                                }
-                                else if (getNewLeader(e.what(), host, port)) {
-                                    LOG_ERR("In reconnect: Got NotLeaderException, switch to leader node [", host, ":", port, "] for subscription");
-                                    HAStreamTableInfo haInfo{info.host, info.port, info.tableName, info.actionName, host, port};
-                                    haStreamTableInfo_.push_back(haInfo);
-                                    info.host = host;
-                                    info.port = port;
-                                } else {
-                                    std::string errMsg = "#attempt=" + std::to_string(p.second.second++) + ", failed to resubscribe, exception: " + e.what();
-                                    if (!info.haSites.empty()) {
-                                        int k = rand() % info.haSites.size();
-                                        host = info.haSites[k].first;
-                                        port = info.haSites[k].second;
-                                        errMsg += ", will retry site: " + host + ":" + std::to_string(port);
-                                    }
-                                    LOG_ERR(errMsg);
-                                }
-                            }
-                        }
-                        currentSiteIndex = (currentSiteIndex + 1) % info.availableSites.size();
-                    }
-
-                    // clear currentSite
-                    if (!isReconnected) {
-                        info.currentSiteIndex = 0;
-                    }
-                }
-                p.second.first = Util::getEpochTime();
+                reconnSnapshot.push_back(p);
             }
         });
+
+        for (auto &p : reconnSnapshot) {
+            if (isExit()) {
+                DLOG("reconnect exit by flag.");
+                return;
+            }
+            SubscribeInfo info;
+            if (!topicSubInfos_.find(p.first, info)) continue;
+            if (!info.resub) continue;
+            // reconn every info.resubTimeout ms
+            if (Util::getEpochTime() - p.second.first <= info.resubTimeout) continue;
+
+            attemptTopicReconnect(p.first, info);
+
+            // Stamp this cycle's retry time if the entry is still queued (it is
+            // removed on success or when aborted via the callback).
+            topicReconn_.op([&](unordered_map<string, pair<long long, long long>> &mp) {
+                auto it = mp.find(p.first);
+                if (it != mp.end()) {
+                    it->second.first = Util::getEpochTime();
+                }
+            });
+        }
+
         if (isExit()) {
             DLOG("reconnect exit by flag.");
             return;
         }
 
-        // if init unsuccessfully
+        // Phase 2: initial subscriptions that failed but asked for resub. Pop
+        // the due items under mtx_ (cheap), then process them lock-free.
+        vector<std::pair<SubscribeInfo, long long>> pendings;
         {
             LockGuard<Mutex> _(&mtx_);
-            vector<std::pair<SubscribeInfo, long long>> v;
-            while (!initResub_.empty() && isExit()==false) {
-                auto pending = initResub_.front();
-                string _host;
-                int _port = 0;
+            std::queue<std::pair<SubscribeInfo, long long>> remaining;
+            while (!initResub_.empty()) {
+                auto pending = std::move(initResub_.front());
                 initResub_.pop();
                 // Try each candidate before waiting between failed rounds.
                 const bool roundComplete = pending.first.availableSites.empty() ||
                     pending.first.currentSiteIndex == static_cast<int>(pending.first.availableSites.size()) - 1;
                 if (roundComplete && Util::getEpochTime() - pending.second <= pending.first.resubTimeout) {
-                    v.emplace_back(std::move(pending));
+                    remaining.push(std::move(pending));
                     continue;
                 }
-                auto info = std::move(pending.first);
-                if (!info.availableSites.empty()) {
-                    info.currentSiteIndex = (info.currentSiteIndex + 1) % info.availableSites.size();
-                    info.host = info.availableSites[info.currentSiteIndex].first;
-                    info.port = info.availableSites[info.currentSiteIndex].second;
-                }
-                int leaderRedirects = 0;
-                while (!isExit()) {
-                    try {
-                        DBConnection conn = buildConn(info.host, info.port);
-                        LockGuard<Mutex> lock(&readyMutex_);
-                        auto topic = subscribeInternal(conn, info);
-                        insertMeta(info, topic);
-                        break;
-                    } catch (exception &e) {
-                        if (info.availableSites.empty() && getNewLeader(e.what(), _host, _port)) {
-                            LOG_ERR("when handle initResub_, Got NotLeaderException, switch to leader node [", _host, ":", _port, "] for subscription");
-                            HAStreamTableInfo haInfo{info.host, info.port, info.tableName, info.actionName, _host, _port};
-                            haStreamTableInfo_.push_back(haInfo);
-                            info.host = _host;
-                            info.port = _port;
-                            // Follow known leaders in this attempt; bound redirect loops.
-                            if (leaderRedirects < 10) {
-                                ++leaderRedirects;
-                                continue;
-                            }
-                        } else {
-                            LOG_ERR("Failed to resubscribe with exception:", e.what());
-                        }
-                        v.emplace_back(std::move(info), Util::getEpochTime());
-                        break;
-                    }
-                }
+                pendings.push_back(std::move(pending));
             }
-            if (isExit()) {
-                DLOG("reconnect exit by flag.");
-                return;
+            while (!remaining.empty()) {
+                initResub_.push(std::move(remaining.front()));
+                remaining.pop();
             }
+        }
 
-            for (auto &i : v) {
-                initResub_.push(std::move(i));
+        for (auto &pending : pendings) {
+            if (isExit()) {
+                // Put back whatever has not been processed so a future client
+                // generation cannot lose it; the client is exiting anyway.
+                LockGuard<Mutex> _(&mtx_);
+                initResub_.push(std::move(pending));
+                continue;
             }
+            processInitResubOne(std::move(pending));
         }
 
         // check reconnected interval time
@@ -1004,7 +1305,91 @@ void StreamingClientImpl::reconnect() {
     DLOG("reconnect exit.");
 }
 
-void StreamingClientImpl::parseMessage(DataInputStreamSP in, ActivePublisherSP  /*publisher*/) {
+void StreamingClientImpl::processInitResubOne(std::pair<SubscribeInfo, long long> pending) {
+    SubscribeInfo info = std::move(pending.first);
+    string _host;
+    int _port = 0;
+    int leaderRedirects = 0;
+
+    if (!info.availableSites.empty()) {
+        info.currentSiteIndex = (info.currentSiteIndex + 1) % info.availableSites.size();
+        info.host = info.availableSites[info.currentSiteIndex].first;
+        info.port = info.availableSites[info.currentSiteIndex].second;
+    }
+
+    // Fast-path cancellation check before doing any RPC.
+    if (!isSubGenActive(info.subKey, info.subGen)) {
+        return;
+    }
+
+    while (!isExit()) {
+        if (!isSubGenActive(info.subKey, info.subGen)) {
+            return;
+        }
+        SubscribeStatusRecord before;
+        string lastErr;
+        if (readStatusRecord(info.subKey, before)) {
+            lastErr = before.lastError;
+        }
+        updateStatusRecord(info, SubscribeState::Resubscribing, lastErr, false, false);
+        if (!invokeStateCallback(SubscribeState::Resubscribing, info, lastErr)) {
+            abortResubscribe(info.subKey, info.ID, info.subGen);
+            return;
+        }
+
+        bool cancelled = false;
+        string newTopic;
+        try {
+            newTopic = doConnectOnce(info, info.host, info.port, info.ID, false, &cancelled);
+        } catch (exception &e) {
+            if (info.availableSites.empty() && getNewLeader(e.what(), _host, _port)) {
+                LOG_ERR("when handle initResub_, Got NotLeaderException, switch to leader node [", _host, ":", _port, "] for subscription");
+                HAStreamTableInfo haInfo{info.host, info.port, info.tableName, info.actionName, _host, _port};
+                haStreamTableInfo_.push_back(haInfo);
+                info.host = _host;
+                info.port = _port;
+                // Follow known leaders in this attempt; bound redirect loops.
+                if (leaderRedirects < 10) {
+                    ++leaderRedirects;
+                    continue;
+                }
+            }
+            if (!isSubGenActive(info.subKey, info.subGen)) {
+                return;
+            }
+            LOG_ERR("Failed to resubscribe with exception:", e.what());
+            updateStatusRecord(info, SubscribeState::ResubscribeFailed, e.what(), false, true);
+            bool cont = invokeStateCallback(SubscribeState::ResubscribeFailed, info, e.what());
+            if (!cont) {
+                abortResubscribe(info.subKey, info.ID, info.subGen);
+                return;
+            }
+            writeBackInitResub(std::move(info));
+            return;
+        }
+
+        if (cancelled) {
+            return;
+        }
+
+        // The empty-topic pending record is superseded by the real topic one
+        // created in insertMeta; nothing else to do here.
+        (void)newTopic;
+        return;
+    }
+    // Exiting: put the item back so nothing is lost mid-flight.
+    writeBackInitResub(std::move(info));
+}
+
+void StreamingClientImpl::writeBackInitResub(SubscribeInfo &&info) {
+    if (!isSubGenActive(info.subKey, info.subGen)) {
+        return;
+    }
+    LockGuard<Mutex> _(&mtx_);
+    initResub_.emplace(std::move(info), Util::getEpochTime());
+}
+
+void StreamingClientImpl::parseMessage(DataInputStreamSP in, ActivePublisherSP publisher) {
 	DLOG("parseMessage start.");
     auto factory = ConstantUnmarshallFactory(in);
     ConstantUnmarshall *unmarshall = nullptr;
@@ -1022,6 +1407,37 @@ void StreamingClientImpl::parseMessage(DataInputStreamSP in, ActivePublisherSP  
     while (isExit() == false) {
         if (ret != OK) {  // blocking mode, ret won't be NODATA
 			DLOG("parseMessage exit with error",ret);
+            // close this socket, and decide per-subscription recovery
+            in->close();
+            in->getSocket().clear();
+            const std::string disconnectErr =
+                "Read stream socket failed or connection closed by peer (IO_ERR=" + std::to_string((int)ret) + ")";
+
+            if (!isListenMode() && !publisher.isNull() && publisher->connGen() != 0) {
+                // Active mode: each subscription owns its connection. Only the
+                // subscription carried by THIS connection is affected, and only
+                // if it is still the current generation — a late EOF from an
+                // unsubscribed or superseded connection must stay silent.
+                const string deadTopic = publisher->topic();
+                SubscribeInfo info;
+                bool current = topicSubInfos_.find(deadTopic, info) && info.connGen == publisher->connGen();
+                if (!current) {
+                    break;
+                }
+                if (!isExit() && isSubGenActive(info.subKey, info.subGen)) {
+                    updateStatusRecord(info, SubscribeState::Disconnected, disconnectErr, false, false);
+                    bool cont = invokeStateCallback(SubscribeState::Disconnected, info, disconnectErr);
+                    if (cont && info.resub && isSubGenActive(info.subKey, info.subGen)) {
+                        topicReconn_.insert(deadTopic, {Util::getEpochTime(), 0});
+                    } else if (!cont) {
+                        abortResubscribe(info.subKey, deadTopic, info.subGen);
+                    }
+                }
+                break;
+            }
+
+            // Legacy listen mode: one connection may carry many topics of the
+            // same site, so recovery is broadcast per site as before.
             if (!actionCntOnTable_.count(aliasTableName) || actionCntOnTable_[aliasTableName] == 0) {
                 break;
             };
@@ -1029,16 +1445,34 @@ void StreamingClientImpl::parseMessage(DataInputStreamSP in, ActivePublisherSP  
                 LOG_WARN("WARNING: ERROR occured before receiving first message, can't do recovery.");
                 break;
             }
-            // close this socket, and do resub
-            in->close();
-            in->getSocket().clear();
 			if (topics.empty())
 				break;
 			auto site = getSite(topics[0]);
             set<string> ts;
             if (liveSubsOnSite_.find(site, ts)) {
+                // Snapshot first, then update state and invoke callbacks without
+                // holding any container lock.
+                vector<std::pair<string, SubscribeInfo>> affected;
                 for (auto &t : ts) {
-                    topicReconn_.insert(t, {Util::getEpochTime(), 0});
+                    SubscribeInfo info;
+                    if (topicSubInfos_.find(t, info)) {
+                        affected.emplace_back(t, info);
+                    }
+                }
+                for (auto &one : affected) {
+                    if (isExit()) {
+                        break;
+                    }
+                    if (!isSubGenActive(one.second.subKey, one.second.subGen)) {
+                        continue;
+                    }
+                    updateStatusRecord(one.second, SubscribeState::Disconnected, disconnectErr, false, false);
+                    bool cont = invokeStateCallback(SubscribeState::Disconnected, one.second, disconnectErr);
+                    if (cont && one.second.resub && isSubGenActive(one.second.subKey, one.second.subGen)) {
+                        topicReconn_.insert(one.first, {Util::getEpochTime(), 0});
+                    } else if (!cont) {
+                        abortResubscribe(one.second.subKey, one.first, one.second.subGen);
+                    }
                 }
             }
             break;
@@ -1229,7 +1663,7 @@ void StreamingClientImpl::sendPublishRequest(DBConnection &conn, SubscribeInfo &
 	}
 }
 
-string StreamingClientImpl::subscribeInternal(DBConnection &conn, SubscribeInfo &info) {
+string StreamingClientImpl::subscribeInternal(DBConnection &conn, SubscribeInfo &info, ActivePublisherSP &publisherOut) {
 	if (info.userName.empty() == false)
 		conn.login(info.userName, info.password, true);
 	ConstantSP result = run(conn, "getSubscriptionTopic", info.tableName, info.actionName);
@@ -1247,6 +1681,9 @@ string StreamingClientImpl::subscribeInternal(DBConnection &conn, SubscribeInfo 
 	for (int i = 0; i < colCount; ++i) colNames.push_back(colLabels->getString(i));
 	info.attributes = colNames;
 
+	// A new connection generation is born once the publish handshake succeeds.
+	info.connGen = nextConnGen_.fetch_add(1);
+
 	if (isListenMode() == false) {
 		std::shared_ptr<DBConnection> activeConn = std::make_shared<DBConnection>(false, false, 30, false, PARSER_TYPE::PARSER_DOLPHINDB, true);
 		if (!activeConn->connect(info.host, info.port, "", "", "", false, vector<string>(), 30, false, -1,
@@ -1254,12 +1691,16 @@ string StreamingClientImpl::subscribeInternal(DBConnection &conn, SubscribeInfo 
 			throw RuntimeException("Failed to connect to server: " + info.host + " " + std::to_string(info.port));
 		}
 		sendPublishRequest(*activeConn, info);
-		ActivePublisherSP publisher = new ActivePublisher(activeConn);
+		// The publisher is NOT pushed to the daemon queue here. The caller first
+		// registers metadata, fires the Connected callback without holding any
+		// lock, and only then publishes the socket for parsing (finishConnect) —
+		// otherwise an early EOF could report Disconnected before Connected.
+		ActivePublisherSP publisher = new ActivePublisher(activeConn, topic, info.subKey, info.connGen);
 		info.socket = publisher->getDataInputStream()->getSocket();
 		// Handshake is done; this socket now carries the data stream, where reads
 		// must block without a response deadline while no messages arrive.
 		info.socket->setRecvTimeout(0);
-		publishers_.push(publisher);
+		publisherOut = publisher;
 	}
 	else {
 		sendPublishRequest(conn, info);
@@ -1271,6 +1712,7 @@ void StreamingClientImpl::insertMeta(SubscribeInfo &info, const string &topic) {
     // Failed initial subscriptions have no server topic. Keep a separate record
     // per subscription until retry succeeds, including handlers added later.
     const string metaTopic = topic.empty() ? info.ID : topic;
+    bool alreadyExisted = false;
     topicSubInfos_.op([&](unordered_map<string, SubscribeInfo> &mp) {
         if (!topic.empty()) {
             auto pending = mp.find(info.ID);
@@ -1279,14 +1721,28 @@ void StreamingClientImpl::insertMeta(SubscribeInfo &info, const string &topic) {
                 mp.erase(pending);
             }
         }
+        auto cur = mp.find(metaTopic);
+        if (cur != mp.end()) {
+            alreadyExisted = true;
+            if (info.handleThread.empty() && !cur->second.handleThread.empty()) {
+                info.handleThread = std::move(cur->second.handleThread);
+            }
+        }
         mp[metaTopic] = info;
     });
-    if (!topic.empty()) {
+    if (!topic.empty() && !alreadyExisted) {
         liveSubsOnSite_.upsert(getSite(topic), [&](set<string> &s) { s.insert(topic); }, {topic});
         actionCntOnTable_.upsert(
             stripActionName(topic), [&](int &cnt) { ++cnt; }, 1);
     }
-    topics_[info.ID] = metaTopic;
+    {
+        LockGuard<Mutex> guard(&statusMutex_);
+        topics_[info.ID] = metaTopic;
+    }
+    if (!topic.empty()) {
+        // A successfully (re)established subscription settles at Connected.
+        updateStatusRecord(info, SubscribeState::Connected, "", true, false, true);
+    }
 }
 
 bool StreamingClientImpl::delMeta(const string &topic, bool exitFlag) {
@@ -1297,7 +1753,10 @@ bool StreamingClientImpl::delMeta(const string &topic, bool exitFlag) {
 		oldinfo=mp[topic];
 		mp.erase(topic);
 	});
-    topics_.erase(oldinfo.ID);
+    {
+        LockGuard<Mutex> guard(&statusMutex_);
+        topics_.erase(oldinfo.ID);
+    }
     if (topic != oldinfo.ID) {
         liveSubsOnSite_.upsert(getSite(topic), [&](set<string> &s) { s.erase(topic); }, {});
         actionCntOnTable_.upsert(
@@ -1323,12 +1782,24 @@ SubscribeInfo StreamingClientImpl::subscribeInternal(const string &host, int por
     string _host = host;
     string _id = host + std::to_string(port) + tableName + actionName;
     int _port = port;
+    // Canonical identity built once from the original user-supplied endpoint;
+    // never rewritten by HA leader switches or backup-site failover.
+    const SubscribeStateInfo origInfo{host, port, tableName, actionName};
+    const string subKey = host + "/" + std::to_string(port) + "/" + tableName + "/" + actionName;
+    const uint64_t subGen = nextSubGen_.fetch_add(1);
     checkServerVersion(host, port, backupSites);
     init();
+    {
+        LockGuard<Mutex> guard(&statusMutex_);
+        activeSubGen_[subKey] = subGen;
+    }
     while (isExit()==false) {
         ++attempt;
         SubscribeInfo info(_id, _host, _port, tableName, actionName, offset, resubscribe, filter, msgAsTable, allowExists,
 			batchSize, userName, password, blobDeserializer, istqueue, isEvent, resubTimeout, subOnce);
+        info.origInfo = origInfo;
+        info.subKey = subKey;
+        info.subGen = subGen;
 		if(!backupSites.empty()){
             info.availableSites.push_back({host, port});
             info.currentSiteIndex = 0;
@@ -1340,30 +1811,47 @@ SubscribeInfo StreamingClientImpl::subscribeInternal(const string &host, int por
             }
         }
         try {
-            DBConnection conn = buildConn(_host, _port);
-			LockGuard<Mutex> lock(&readyMutex_);
-			topic = subscribeInternal(conn, info);
-			insertMeta(info, topic);
+            topic = doConnectOnce(info, _host, _port, "", deferInitialConnect_, nullptr);
             return info;
         } catch (exception &e) {
             if(!backupSites.empty()){
+                insertMeta(info, topic);
+                updateStatusRecord(info, SubscribeState::ResubscribeFailed, e.what(), true, true, true);
                 LockGuard<Mutex> _(&mtx_);
                 initResub_.emplace(info, Util::getEpochTime());
-                insertMeta(info, topic);
                 return info;
             }
             else if (attempt <= 10 && getNewLeader(e.what(), _host, _port)) {
                 LOG_ERR("Got NotLeaderException, switch to leader node [", _host, ":", _port, "] for subscription");
-                HAStreamTableInfo info{host, port, tableName, actionName, _host, _port};
-                haStreamTableInfo_.push_back(info);
+                HAStreamTableInfo haInfo{host, port, tableName, actionName, _host, _port};
+                haStreamTableInfo_.push_back(haInfo);
             } else if (resubscribe) {
+                insertMeta(info, topic);
+                updateStatusRecord(info, SubscribeState::ResubscribeFailed, e.what(), true, true, true);
                 LockGuard<Mutex> _(&mtx_);
                 initResub_.emplace(info, Util::getEpochTime());
-                insertMeta(info, topic);
                 return info;
             } else {
+                {
+                    LockGuard<Mutex> guard(&statusMutex_);
+                    auto genIt = activeSubGen_.find(subKey);
+                    if (genIt != activeSubGen_.end() && genIt->second == subGen) {
+                        activeSubGen_.erase(genIt);
+                    }
+                    auto pendIt = pendingConnects_.find(subKey);
+                    if (pendIt != pendingConnects_.end() && pendIt->second.info.subGen == subGen) {
+                        pendingConnects_.erase(pendIt);
+                    }
+                }
                 throw;
             }
+        }
+    }
+    {
+        LockGuard<Mutex> guard(&statusMutex_);
+        auto genIt = activeSubGen_.find(subKey);
+        if (genIt != activeSubGen_.end() && genIt->second == subGen) {
+            activeSubGen_.erase(genIt);
         }
     }
 	return SubscribeInfo();
@@ -1375,10 +1863,25 @@ void StreamingClientImpl::unsubscribeInternal(const string &host, int port, cons
     int port_ = port;
     string topic;
     string _id = host + std::to_string(port) + tableName + actionName;
+    const string subKey = host + "/" + std::to_string(port) + "/" + tableName + "/" + actionName;
+    ActivePublisherSP droppedPendingPublisher;
     {
-        // Wait for an in-flight initial retry, then cancel queued retries before
-        // looking up the final topic. Never hold mtx_ while joining handlers.
-        // Other queued subscriptions keep their last-failure timestamps.
+        // Invalidate the active generation immediately so any in-flight connect
+        // or reconnect attempt drops its result rather than resurrecting state.
+        LockGuard<Mutex> guard(&statusMutex_);
+        activeSubGen_.erase(subKey);
+        auto pendIt = pendingConnects_.find(subKey);
+        if (pendIt != pendingConnects_.end()) {
+            droppedPendingPublisher = pendIt->second.publisher;
+            pendingConnects_.erase(pendIt);
+        }
+    }
+    if (!droppedPendingPublisher.isNull()) {
+        droppedPendingPublisher->close();
+    }
+    {
+        // Cancel queued initial retries before looking up the final topic.
+        // Never hold mtx_ while joining handlers.
         LockGuard<Mutex> lock(&mtx_);
         std::queue<std::pair<SubscribeInfo, long long>> remaining;
         while (!initResub_.empty()) {
@@ -1389,20 +1892,37 @@ void StreamingClientImpl::unsubscribeInternal(const string &host, int port, cons
         }
         initResub_.swap(remaining);
     }
+    string metaTopic;
+    {
+        LockGuard<Mutex> guard(&statusMutex_);
+        auto iter = topics_.find(_id);
+        if (iter != topics_.end()) {
+            metaTopic = iter->second;
+        }
+    }
     DBConnection conn;
-    auto iter = topics_.find(_id);
-    if(iter != topics_.end()){
-        topic = iter->second;
+    bool needConn = false;
+    string oldSubKey;
+    if(!metaTopic.empty()){
+        topic = metaTopic;
         SubscribeInfo info;
         if (!topicSubInfos_.find(topic, info)) {
             LOG_WARN("[WARN] subscription of topic", topic, "not existed");
+            removeStatusRecord(subKey);
             return;
         }
+        oldSubKey = info.subKey;
         if(!info.availableSites.empty()){
             host_ = info.availableSites[info.currentSiteIndex].first;
             port_ = info.availableSites[info.currentSiteIndex].second;
         }
-        conn = buildConn(host_, port_);
+        // In active mode the local metadata is sufficient to tear down the
+        // subscription: no server RPC is needed here, so unsubscribe keeps
+        // working even when the server is unreachable or the table is gone.
+        needConn = isListenMode();
+        if (needConn) {
+            conn = buildConn(host_, port_);
+        }
     }
     else{
         //when unsubscribe using the follow node, get the leader node info from haStreamTableInfo_
@@ -1423,14 +1943,25 @@ void StreamingClientImpl::unsubscribeInternal(const string &host, int port, cons
                 haStreamTableInfo_.erase(iter2);
             }
         }
+        needConn = true;
         conn = buildConn(host_, port_);
         topic = run(conn, "getSubscriptionTopic", tableName, actionName)->get(0)->getString();
-        if (!topicSubInfos_.count(topic)) {
+        SubscribeInfo info;
+        if (!topicSubInfos_.find(topic, info)) {
             LOG_WARN("[WARN] subscription of topic", topic, "not existed");
+            removeStatusRecord(subKey);
             return;
         }
+        oldSubKey = info.subKey;
     }
+    topicReconn_.erase(topic);
 	delMeta(topic, true);
+    if (!oldSubKey.empty() && oldSubKey != subKey) {
+        LockGuard<Mutex> guard(&statusMutex_);
+        activeSubGen_.erase(oldSubKey);
+        subStatuses_.erase(oldSubKey);
+    }
+    removeStatusRecord(subKey);
 	while(gcSocketThread_.size() > 0){
 		gcSocketThread_.removeItem([&](const SocketThread &socketthread){
 			return socketthread.thread->isComplete();
@@ -1454,6 +1985,26 @@ void StreamingClient::exit() {
 
 bool StreamingClient::isExit() {
 	return impl_->isExit();
+}
+
+void StreamingClient::setStateCallback(SubscribeStateCallback callback) {
+	impl_->setStateCallback(std::move(callback));
+}
+
+void StreamingClient::setDeferInitialConnect(bool defer) {
+	impl_->setDeferInitialConnect(defer);
+}
+
+void StreamingClient::completeInitialConnect(const string &subKey) {
+	impl_->completeInitialConnect(subKey);
+}
+
+SubscribeStatusRecord StreamingClient::getSubscriptionStatus(const string &subKey) {
+	return impl_->getSubscriptionStatus(subKey);
+}
+
+std::vector<SubscribeStatusRecord> StreamingClient::getSubscriptionStatuses() {
+	return impl_->getSubscriptionStatuses();
 }
 
 SubscribeInfo StreamingClient::subscribeInternal(string host, int port, string tableName, string actionName,

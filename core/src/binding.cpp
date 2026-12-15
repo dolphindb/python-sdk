@@ -412,6 +412,22 @@ converter::ArrayVectorToColumns parseArrayVectorToColumns(const py::handle &valu
     return result;
 }
 
+ddb::REQUEST_COMPRESSION parseRequestCompression(const py::handle &compress, ddb::PROTOCOL protocol) {
+    if (compress.is_none()) {
+        return ddb::REQUEST_COMPRESSION_DEFAULT;
+    }
+    if (!PyBool_Check(compress.ptr())) {
+        throw py::type_error("compress must be None, True or False.");
+    }
+    if (compress.cast<bool>()) {
+        if (protocol == ddb::PROTOCOL_ARROW) {
+            throw py::value_error("The Arrow protocol does not support compression.");
+        }
+        return ddb::REQUEST_COMPRESSION_ENABLED;
+    }
+    return ddb::REQUEST_COMPRESSION_DISABLED;
+}
+
 class PyDBConnection;
 void signal_handler_fun(int signum);
 
@@ -430,7 +446,8 @@ public:
     py::object run(const std::string &script, int taskId, const py::args &args,
                    const py::handle &clearMemory = py::none(), const py::handle &pickleTableToList = py::none(),
                    const py::handle &priority = py::none(), const py::handle &parallelism = py::none(),
-                   const py::handle &disableDecimal = py::none()) {
+                   const py::handle &disableDecimal = py::none(), const py::handle &compress = py::none()) {
+        auto compression = parseRequestCompression(compress, dbConnectionPool_.getProtocol());
         bool clearMemory_ = false;
         if (!clearMemory.is_none()) {
             clearMemory_ = clearMemory.cast<bool>();
@@ -459,14 +476,14 @@ public:
         if (args.empty()) {
             // script mode
             TRY dbConnectionPool_.runPy(script, taskId, priority_, parallelism_, 0, clearMemory_, pickleTableToList_,
-                                        disableDecimal_);
+                                        disableDecimal_, compression);
             CATCH_EXCEPTION("<Exception> in run: ")
         } else {
             // function mode
             std::vector<ddb::RequestArgument> requestArgs =
                 makeRequestArguments(args, dbConnectionPool_.getProtocol() == ddb::PROTOCOL_ARROW);
             TRY dbConnectionPool_.runPy(script, requestArgs, taskId, priority_, parallelism_, 0, clearMemory_,
-                                        ddb::REQUEST_FORMAT_AUTO, pickleTableToList_, disableDecimal_);
+                                        ddb::REQUEST_FORMAT_AUTO, pickleTableToList_, disableDecimal_, compression);
             CATCH_EXCEPTION("<Exception> in run: ")
         }
         return py::none();
@@ -663,7 +680,12 @@ public:
                 throw std::runtime_error("non-string key in upload dictionary is not allowed");
             }
             names.push_back(it->first.cast<std::string>());
-            objs.push_back(makeRequestArgument(it->second, allowArrow));
+            if (it->second.is_none()) {
+                // An omitted argument would leave the variable uninitialized.
+                objs.emplace_back(ddb::Constant::null_);
+            } else {
+                objs.push_back(makeRequestArgument(it->second, allowArrow));
+            }
         }
 
         TRY py::object addr;
@@ -694,8 +716,9 @@ public:
     py::object run(const std::string &script, const py::args &args, const py::handle &clearMemory = py::none(),
                    const py::handle &pickleTableToList = py::none(), const py::handle &priority = py::none(),
                    const py::handle &parallelism = py::none(), const py::handle &disableDecimal = py::none(), const py::handle &withTableSchema = py::none(),
-                   const py::handle &arrayVectorToColumns = py::bool_(false)) {
+                   const py::handle &arrayVectorToColumns = py::bool_(false), const py::handle &compress = py::none()) {
         auto arrayColumns = parseArrayVectorToColumns(arrayVectorToColumns);
+        auto compression = parseRequestCompression(compress, dbConnection_.getProtocol());
         if (enableJobCancellation_) {
             ddb::LockGuard<ddb::Mutex> LockGuard(&PyDBConnection::mapMutex_);
             if (PyDBConnection::runningMap_.count(this) == 0) {
@@ -777,14 +800,14 @@ public:
         if (args.empty()) {
             // script mode
             TRY result = dbConnection_.runPy(script, priority_, parallelism_, 0, clearMemory_, pickleTableToList_,
-                                             disableDecimal_, withTableSchema_, arrayColumns);
+                                             disableDecimal_, withTableSchema_, arrayColumns, compression);
             CATCH_EXCEPTION("<Exception> in run: ")
         } else {
             // function mode
             TRY std::vector<ddb::RequestArgument> requestArgs =
                     makeRequestArguments(args, isArrowProtocol(dbConnection_));
             result = dbConnection_.runPy(script, requestArgs, priority_, parallelism_, 0, clearMemory_,
-                                         ddb::REQUEST_FORMAT_AUTO, pickleTableToList_, disableDecimal_, withTableSchema_, arrayColumns);
+                                         ddb::REQUEST_FORMAT_AUTO, pickleTableToList_, disableDecimal_, withTableSchema_, arrayColumns, compression);
             CATCH_EXCEPTION("<Exception> in run: ")
         }
         return result;
@@ -793,8 +816,9 @@ public:
     py::object exec(const std::string &script, const py::handle &clearMemory = py::none(),
                    const py::handle &pickleTableToList = py::none(), const py::handle &priority = py::none(),
                    const py::handle &parallelism = py::none(), const py::handle &disableDecimal = py::none(), const py::handle &withTableSchema = py::none(),
-                   const py::handle &arrayVectorToColumns = py::bool_(false)) {
+                   const py::handle &arrayVectorToColumns = py::bool_(false), const py::handle &compress = py::none()) {
         auto arrayColumns = parseArrayVectorToColumns(arrayVectorToColumns);
+        auto compression = parseRequestCompression(compress, dbConnection_.getProtocol());
         if (enableJobCancellation_) {
             ddb::LockGuard<ddb::Mutex> LockGuard(&PyDBConnection::mapMutex_);
             if (PyDBConnection::runningMap_.count(this) == 0) {
@@ -875,7 +899,7 @@ public:
         py::object result;
         // script mode
         TRY result = dbConnection_.runPy(script, priority_, parallelism_, 0, clearMemory_, pickleTableToList_,
-                                            disableDecimal_, withTableSchema_, arrayColumns);
+                                            disableDecimal_, withTableSchema_, arrayColumns, compression);
         CATCH_EXCEPTION("<Exception> in exec: ")
         return result;
     }
@@ -883,8 +907,9 @@ public:
     py::object call(const std::string &func, const py::args &args, const py::handle &clearMemory = py::none(),
                    const py::handle &pickleTableToList = py::none(), const py::handle &priority = py::none(),
                    const py::handle &parallelism = py::none(), const py::handle &disableDecimal = py::none(), const py::handle &withTableSchema = py::none(),
-                   const py::handle &arrayVectorToColumns = py::bool_(false)) {
+                   const py::handle &arrayVectorToColumns = py::bool_(false), const py::handle &compress = py::none()) {
         auto arrayColumns = parseArrayVectorToColumns(arrayVectorToColumns);
+        auto compression = parseRequestCompression(compress, dbConnection_.getProtocol());
         if (enableJobCancellation_) {
             ddb::LockGuard<ddb::Mutex> LockGuard(&PyDBConnection::mapMutex_);
             if (PyDBConnection::runningMap_.count(this) == 0) {
@@ -967,14 +992,15 @@ public:
         TRY std::vector<ddb::RequestArgument> requestArgs =
                 makeRequestArguments(args, isArrowProtocol(dbConnection_));
         result = dbConnection_.runPy(func, requestArgs, priority_, parallelism_, 0, clearMemory_,
-                                     ddb::REQUEST_FORMAT_AUTO, pickleTableToList_, disableDecimal_, withTableSchema_, arrayColumns);
+                                     ddb::REQUEST_FORMAT_AUTO, pickleTableToList_, disableDecimal_, withTableSchema_, arrayColumns, compression);
         CATCH_EXCEPTION("<Exception> in call: ")
         return result;
     }
 
     BlockReader runBlock(const string &script, const py::handle &clearMemory = py::none(),
                          const py::handle &fetchSize = py::none(), const py::handle &priority = py::none(),
-                         const py::handle &parallelism = py::none()) {
+                         const py::handle &parallelism = py::none(), const py::handle &compress = py::none()) {
+        auto compression = parseRequestCompression(compress, dbConnection_.getProtocol());
         bool clearMemory_ = false;
         if (!clearMemory.is_none()) {
             clearMemory_ = clearMemory.cast<bool>();
@@ -999,7 +1025,9 @@ public:
             throw std::runtime_error(std::string("<Exception> in runBlock: fetchSize must be greater than 8192"));
         }
         ddb::ConstantSP result;
-        TRY result = dbConnection_.run(script, priority_, parallelism_, fetchSize_, clearMemory_);
+        TRY
+            py::gil_scoped_release gil_release;
+            result = dbConnection_.run(script, priority_, parallelism_, fetchSize_, clearMemory_, compression);
         CATCH_EXCEPTION("<Exception> in runBlock: ")
         BlockReader blockReader(result);
         return blockReader;
@@ -1572,6 +1600,105 @@ public:
         for (auto &it : topicThread_) { topics.append(it.first); }
         return topics;
     }
+    // Builds the C++-side state callback bridging into the Python callable.
+    // The borrowed pointer stays valid because stateCallback_ holds a strong
+    // reference until after all native threads have been joined in the
+    // destructor (same discipline as handlerKeep_).
+    ddb::SubscribeStateCallback makeStateCallback() {
+        if (stateCallback_.is_none() || !stateCallback_) {
+            return nullptr;
+        }
+        PyObject *cbPtr = stateCallback_.ptr();
+        return [cbPtr](ddb::SubscribeState state, const ddb::SubscribeStateInfo &info,
+                       const std::string &error) -> bool {
+            if (!Py_IsInitialized()) {
+                return false;
+            }
+            py::gil_scoped_acquire acquire;
+            try {
+                py::object cb = py::reinterpret_borrow<py::object>(cbPtr);
+                py::object streaming = py::module_::import("dolphindb.streaming");
+                py::object pyInfo = streaming.attr("SubscribeInfo")(
+                    py::arg("host") = info.host, py::arg("port") = info.port,
+                    py::arg("table_name") = info.tableName, py::arg("action_name") = info.actionName);
+                py::object pyState = py::cast(state);
+                py::object pyError = error.empty() ? py::none() : py::cast(error);
+                py::object ret = cb(pyState, pyInfo, pyError);
+                if (ret.is_none()) {
+                    return true;
+                }
+                if (py::isinstance<py::bool_>(ret)) {
+                    return py::cast<bool>(ret);
+                }
+                PyErr_WarnEx(PyExc_RuntimeWarning,
+                             "streaming state callback should return bool or None; treating as continue", 1);
+                return true;
+            } catch (py::error_already_set &e) {
+                e.restore();
+                PyErr_Print();
+                PyErr_Clear();
+                return true;
+            } catch (...) {
+                return true;
+            }
+        };
+    }
+    void initStateCallback(const py::object &cb) {
+        if (!cb.is_none() && !PyCallable_Check(cb.ptr())) {
+            throw py::type_error("callback must be callable or None");
+        }
+        stateCallback_ = cb.is_none() ? py::object() : cb;
+    }
+    // Converts one native status record to a plain dict; the Python wrapper
+    // assembles the public SubscribeStatus object from it.
+    static py::dict statusRecordToDict(const ddb::SubscribeStatusRecord &rec) {
+        py::dict d;
+        d["host"] = rec.info.host;
+        d["port"] = rec.info.port;
+        d["table_name"] = rec.info.tableName;
+        d["action_name"] = rec.info.actionName;
+        d["state"] = py::cast(rec.state);
+        d["last_error"] = rec.lastError.empty() ? py::none() : py::cast(rec.lastError);
+        d["reconnect_attempts"] = rec.reconnectAttempts;
+        return d;
+    }
+    template <typename ClientT>
+    py::dict getSubscriptionStatusImpl(ClientT &client, const std::string &host, int port,
+                                       const std::string &tableName, const std::string &actionName) {
+        const std::string subKey = concatTopic(host, port, tableName, actionName);
+        ddb::SubscribeStatusRecord rec;
+        {
+            py::gil_scoped_release release;
+            rec = client->getSubscriptionStatus(subKey);
+        }
+        return statusRecordToDict(rec);
+    }
+    template <typename ClientT>
+    py::dict getSubscriptionStatusesImpl(ClientT &client) {
+        std::vector<ddb::SubscribeStatusRecord> recs;
+        {
+            py::gil_scoped_release release;
+            recs = client->getSubscriptionStatuses();
+        }
+        py::dict out;
+        for (const auto &rec : recs) {
+            const std::string key = concatTopic(rec.info.host, rec.info.port, rec.info.tableName, rec.info.actionName);
+            out[py::str(key)] = statusRecordToDict(rec);
+        }
+        return out;
+    }
+    // Destructor step shared by all clients: join native threads without the
+    // GIL, then drop the Python callback reference while holding it.
+    template <typename ClientT>
+    void shutdownClientImpl(ClientT &client) {
+        {
+            py::gil_scoped_release release;
+            if (!client.isNull()) {
+                client->exit();
+            }
+        }
+        stateCallback_ = py::object();
+    }
 protected:
     void unsubscribeImpl(
         const std::string   &host,
@@ -1579,50 +1706,68 @@ protected:
         const std::string   &tableName,
         const std::string   &actionName,
         std::function<void(std::string, int, std::string, std::string)> unsubscribe) {
-        ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
-        std::string topic = concatTopic(host, port, tableName, actionName);
-        if (!hasTopic(topic)) { throw std::runtime_error("subscription " + topic + " not exists"); }
+        const std::string topic = concatTopic(host, port, tableName, actionName);
         {
+            ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+            if (!hasTopic(topic) || inFlightUnsubscribes_.count(topic)) {
+                throw std::runtime_error("subscription " + topic + " not exists");
+            }
+            inFlightUnsubscribes_.insert(topic);
+        }
+        auto dropUnsubInFlight = [&]() {
+            ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+            inFlightUnsubscribes_.erase(topic);
+        };
+        try {
             TRY
             py::gil_scoped_release release;
             unsubscribe(host, port, tableName, actionName);
             CATCH_EXCEPTION("<Exception> in unsubscribe: ")
+        } catch (...) {
+            dropUnsubInFlight();
+            throw;
         }
-        // Self-unsubscribe cannot join the current handler thread. Retain both
-        // its closure and Python owner until it has exited.
         std::vector<ddb::ThreadSP> retiringThreads;
-        vector<ddb::ThreadSP> &threads = topicThread_[topic];
-        for (auto &thread : threads) {
-            retiringThreads.push_back(std::move(thread));
-        }
-        topicThread_.erase(topic);
         py::object retiringHandler;
-        auto handlerIt = handlerKeep_.find(topic);
-        if (handlerIt != handlerKeep_.end()) {
-            retiringHandler = std::move(handlerIt->second);
-            handlerKeep_.erase(handlerIt);
-        }
-        std::vector<ddb::ThreadSP> pendingThreads;
-        for (auto &thread : retiringThreads) {
-            // Native unsubscribe joins handlers other than the calling worker
-            // and removes their metadata. Retain a self-unsubscribing worker
-            // until it exits; only binding will join it afterwards.
-            if (!thread->isComplete()) {
-                pendingThreads.push_back(std::move(thread));
+        {
+            ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+            inFlightUnsubscribes_.erase(topic);
+            auto threadIt = topicThread_.find(topic);
+            if (threadIt != topicThread_.end()) {
+                for (auto &thread : threadIt->second) {
+                    retiringThreads.push_back(std::move(thread));
+                }
+                topicThread_.erase(threadIt);
+            }
+            auto handlerIt = handlerKeep_.find(topic);
+            if (handlerIt != handlerKeep_.end()) {
+                retiringHandler = std::move(handlerIt->second);
+                handlerKeep_.erase(handlerIt);
+            }
+            std::vector<ddb::ThreadSP> pendingThreads;
+            for (auto &thread : retiringThreads) {
+                // Native unsubscribe joins handlers other than the calling worker
+                // and removes their metadata. Retain a self-unsubscribing worker
+                // until it exits; only binding will join it afterwards.
+                if (!thread->isComplete()) {
+                    pendingThreads.push_back(std::move(thread));
+                }
+            }
+            if (!pendingThreads.empty()) {
+                retiredSubscriptions_.push_back({std::move(retiringHandler), std::move(pendingThreads)});
             }
         }
-        if (!pendingThreads.empty()) {
-            retiredSubscriptions_.push_back({std::move(retiringHandler), std::move(pendingThreads)});
-        }
-        lockGuard.unlock();
         retiringThreads.clear();
         retiringHandler = py::object();
         collectRetiredSubscriptions();
     }
     void clearAllSubscribeImpl(std::function<void(std::string, int, std::string, std::string)> unsubscribe) {
         vector<std::string> topics;
-        for (auto &it : topicThread_) {
-            topics.emplace_back(it.first);
+        {
+            ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+            for (auto &it : topicThread_) {
+                topics.emplace_back(it.first);
+            }
         }
         for (auto &it : topics) {
             std::vector<std::string> args = _split(it, '/');
@@ -1684,6 +1829,9 @@ protected:
     // Python entry points hold the GIL. Derived clients stop active workers and
     // wait for retired workers before these Python callback owners are released.
     ddb::Mutex mutex_;
+    py::object stateCallback_;
+    std::unordered_set<std::string> inFlightSubscribes_;
+    std::unordered_set<std::string> inFlightUnsubscribes_;
     std::unordered_map<std::string, py::object> handlerKeep_;
     std::unordered_map<std::string, std::vector<ddb::ThreadSP>> topicThread_;
     std::vector<RetiredSubscription> retiredSubscriptions_;
@@ -1699,15 +1847,20 @@ public:
     PyThreadedClient(py::dict config) {
         const int listeningPort = py::cast<int>(config["port"]);
         client_ = new ddb::ThreadedClient(listeningPort);
+        client_->setDeferInitialConnect(true);
+        if (config.contains("callback") && !config["callback"].is_none()) {
+            initStateCallback(py::cast<py::object>(config["callback"]));
+            client_->setStateCallback(makeStateCallback());
+        }
     }
     ~PyThreadedClient() override {
         clearAllSubscribeImpl([this](std::string host, int port, std::string tableName, std::string actionName) {
             this->client_->unsubscribe(host, port, tableName, actionName);
         });
+        shutdownClientImpl(client_);
     }
     std::string subscribe(py::dict config) {
         collectRetiredSubscriptions();
-        ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
         const std::string host = py::cast<std::string>(config["host"]);
         const int port = py::cast<int>(config["port"]);
         const std::string tableName = py::cast<std::string>(config["table_name"]);
@@ -1739,10 +1892,24 @@ public:
             ddb::ConstantSP ddb_str_filter = new ddb::String(str_filter);
             ddb_filter = (ddb::VectorSP)ddb_str_filter;
         }
-        if (hasTopic(topic)) { throw std::runtime_error("subscription " + topic + " already exists"); }
+        if (batch_size <= 0 && msg_as_table) {
+            throw py::value_error("msg_as_table must be False when batch_size is 0");
+        }
+        {
+            ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+            if (hasTopic(topic) || inFlightSubscribes_.count(topic) || inFlightUnsubscribes_.count(topic)) {
+                throw std::runtime_error("subscription " + topic + " already exists");
+            }
+            inFlightSubscribes_.insert(topic);
+        }
+        auto dropInFlight = [&]() {
+            ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+            inFlightSubscribes_.erase(topic);
+        };
         py::object callback = py::cast<py::object>(config["handler"]);
         PyObject *callbackPtr = callback.ptr();
 
+        try {
         if (batch_size > 0) {
             ddb::MessageBatchHandler ddbHanlder = [callbackPtr, msg_as_table,
                                                    has_stream_deser](const std::vector<ddb::Message> &msgs) {
@@ -1768,19 +1935,24 @@ public:
                     handler(pyMsg);
                 }
             };
-            TRY
             std::vector<ddb::ThreadSP> threads;
-            ddb::ThreadSP thread = client_->subscribe(
-                host, port, ddbHanlder, tableName, actionName, offset, resub, ddb_filter, false, batch_size, throttle,
-                msg_as_table, userName, passWord, stream_deser_ptr, backup_sites, resub_timeout, sub_once);
-            threads.push_back(thread);
-            topicThread_[topic] = threads;
-            keepHandler(topic, std::move(callback));
-            CATCH_EXCEPTION("<Exception> in subscribe: ")
-        } else {
-            if (msg_as_table) {
-                throw py::value_error("msg_as_table must be False when batch_size is 0");
+            ddb::ThreadSP thread;
+            {
+                TRY
+                py::gil_scoped_release release;
+                thread = client_->subscribe(
+                    host, port, ddbHanlder, tableName, actionName, offset, resub, ddb_filter, false, batch_size, throttle,
+                    msg_as_table, userName, passWord, stream_deser_ptr, backup_sites, resub_timeout, sub_once);
+                CATCH_EXCEPTION("<Exception> in subscribe: ")
             }
+            threads.push_back(thread);
+            {
+                ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+                inFlightSubscribes_.erase(topic);
+                topicThread_[topic] = threads;
+                keepHandler(topic, std::move(callback));
+            }
+        } else {
             ddb::MessageHandler ddbHanlder = [callbackPtr, has_stream_deser](const ddb::Message &msg) {
                 // handle GIL
                 py::gil_scoped_acquire acquire;
@@ -1791,17 +1963,39 @@ public:
                 }
                 handler(row);
             };
-            TRY
             std::vector<ddb::ThreadSP> threads;
-            ddb::ThreadSP thread = client_->subscribe(host, port, ddbHanlder, tableName, actionName, offset, resub,
-                                                    ddb_filter, false, false, userName, passWord,
-                                                    stream_deser_ptr, backup_sites, resub_timeout, sub_once);
+            ddb::ThreadSP thread;
+            {
+                TRY
+                py::gil_scoped_release release;
+                thread = client_->subscribe(host, port, ddbHanlder, tableName, actionName, offset, resub,
+                                            ddb_filter, false, false, userName, passWord,
+                                            stream_deser_ptr, backup_sites, resub_timeout, sub_once);
+                CATCH_EXCEPTION("<Exception> in subscribe: ")
+            }
             threads.push_back(thread);
-            topicThread_[topic] = threads;
-            keepHandler(topic, std::move(callback));
-            CATCH_EXCEPTION("<Exception> in subscribe: ")
+            {
+                ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+                inFlightSubscribes_.erase(topic);
+                topicThread_[topic] = threads;
+                keepHandler(topic, std::move(callback));
+            }
+        }
+        } catch (...) {
+            dropInFlight();
+            throw;
+        }
+        {
+            py::gil_scoped_release release;
+            client_->completeInitialConnect(topic);
         }
         return topic;
+    }
+    py::dict getSubscriptionStatus(const std::string &host, int port, const std::string &tableName, const std::string &actionName) {
+        return getSubscriptionStatusImpl(client_, host, port, tableName, actionName);
+    }
+    py::dict getSubscriptionStatuses() {
+        return getSubscriptionStatusesImpl(client_);
     }
     void unsubscribe(
         const std::string &host,
@@ -1825,15 +2019,20 @@ public:
         const int listeningPort = py::cast<int>(config["port"]);
         const int threadPoolSize = py::cast<int>(config["thread_count"]);
         client_ = new ddb::ThreadPooledClient(listeningPort, threadPoolSize);
+        client_->setDeferInitialConnect(true);
+        if (config.contains("callback") && !config["callback"].is_none()) {
+            initStateCallback(py::cast<py::object>(config["callback"]));
+            client_->setStateCallback(makeStateCallback());
+        }
     }
     ~PyThreadPooledClient() override {
         clearAllSubscribeImpl([this](std::string host, int port, std::string tableName, std::string actionName) {
             this->client_->unsubscribe(host, port, tableName, actionName);
         });
+        shutdownClientImpl(client_);
     }
     std::string subscribe(const py::dict &config) {
         collectRetiredSubscriptions();
-        ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
         const std::string host = py::cast<std::string>(config["host"]);
         const int port = py::cast<int>(config["port"]);
         const std::string tableName = py::cast<std::string>(config["table_name"]);
@@ -1865,17 +2064,27 @@ public:
             ddb::ConstantSP ddb_str_filter = new ddb::String(str_filter);
             ddb_filter = (ddb::VectorSP)ddb_str_filter;
         }
-        if (hasTopic(topic)) { throw std::runtime_error("subscription " + topic + " already exists"); }
-        py::object callback = py::cast<py::object>(config["handler"]);
-        PyObject *callbackPtr = callback.ptr();
-
         if (batch_size > 0) {
             throw std::runtime_error("Thread pool streaming doesn't support batch subscribe");
         }
-
         if (msg_as_table) {
             throw py::value_error("msg_as_table must be False when batch_size is 0");
         }
+        {
+            ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+            if (hasTopic(topic) || inFlightSubscribes_.count(topic) || inFlightUnsubscribes_.count(topic)) {
+                throw std::runtime_error("subscription " + topic + " already exists");
+            }
+            inFlightSubscribes_.insert(topic);
+        }
+        auto dropInFlight = [&]() {
+            ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+            inFlightSubscribes_.erase(topic);
+        };
+        py::object callback = py::cast<py::object>(config["handler"]);
+        PyObject *callbackPtr = callback.ptr();
+
+        try {
         ddb::MessageHandler ddbHanlder = [callbackPtr, has_stream_deser](const ddb::Message &msg) {
             // handle GIL
             py::gil_scoped_acquire acquire;
@@ -1886,15 +2095,36 @@ public:
             }
             handler(row);
         };
-        TRY
         std::vector<ddb::ThreadSP> threads;
-        threads =
-            client_->subscribe(host, port, ddbHanlder, tableName, actionName, offset, resub, ddb_filter, false, false,
-                               userName, passWord, stream_deser_ptr, backup_sites, resub_timeout, sub_once);
-        topicThread_[topic] = threads;
-        keepHandler(topic, std::move(callback));
-        CATCH_EXCEPTION("<Exception> in subscribe: ")
+        {
+            TRY
+            py::gil_scoped_release release;
+            threads =
+                client_->subscribe(host, port, ddbHanlder, tableName, actionName, offset, resub, ddb_filter, false, false,
+                                   userName, passWord, stream_deser_ptr, backup_sites, resub_timeout, sub_once);
+            CATCH_EXCEPTION("<Exception> in subscribe: ")
+        }
+        {
+            ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+            inFlightSubscribes_.erase(topic);
+            topicThread_[topic] = threads;
+            keepHandler(topic, std::move(callback));
+        }
+        } catch (...) {
+            dropInFlight();
+            throw;
+        }
+        {
+            py::gil_scoped_release release;
+            client_->completeInitialConnect(topic);
+        }
         return topic;
+    }
+    py::dict getSubscriptionStatus(const std::string &host, int port, const std::string &tableName, const std::string &actionName) {
+        return getSubscriptionStatusImpl(client_, host, port, tableName, actionName);
+    }
+    py::dict getSubscriptionStatuses() {
+        return getSubscriptionStatusesImpl(client_);
     }
     void unsubscribe(
         const std::string &host,
@@ -1913,7 +2143,8 @@ public:
     PyEventClient(
         const py::list &eventSchemes,
         const std::vector<std::string> &eventTimeKeys,
-        const std::vector<std::string> &commonKeys) : PyStreamingClient() {
+        const std::vector<std::string> &commonKeys,
+        const py::object &callback) : PyStreamingClient() {
         std::vector<ddb::EventSchema> schemes;
         for (const auto &scheme : eventSchemes) {
             ddb::SmartPointer<PyEventScheme> pyScheme = new PyEventScheme(py::reinterpret_borrow<py::object>(scheme));
@@ -1921,11 +2152,17 @@ public:
             schemes.push_back(pyScheme->scheme());
         }
         client_ = new ddb::EventClient(schemes, eventTimeKeys, commonKeys);
+        client_->setDeferInitialConnect(true);
+        if (!callback.is_none()) {
+            initStateCallback(callback);
+            client_->setStateCallback(makeStateCallback());
+        }
     }
     ~PyEventClient() override {
         clearAllSubscribeImpl([this](std::string host, int port, std::string tableName, std::string actionName) {
             this->client_->unsubscribe(host, port, tableName, actionName);
         });
+        shutdownClientImpl(client_);
     }
     void subscribe(
         const std::string &host,
@@ -1938,9 +2175,18 @@ public:
         const std::string &userName,
         const std::string &passWord) {
         collectRetiredSubscriptions();
-        ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
         std::string topic = concatTopic(host, port, tableName, actionName);
-        if (hasTopic(topic)) { throw std::runtime_error("subscription " + topic + " already exists"); }
+        {
+            ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+            if (hasTopic(topic) || inFlightSubscribes_.count(topic) || inFlightUnsubscribes_.count(topic)) {
+                throw std::runtime_error("subscription " + topic + " already exists");
+            }
+            inFlightSubscribes_.insert(topic);
+        }
+        auto dropInFlight = [&]() {
+            ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+            inFlightSubscribes_.erase(topic);
+        };
         PyObject *callbackPtr = handler.ptr();
         ddb::EventMessageHandler ddbHanlder = [callbackPtr, this](const std::string &name, const std::vector<ddb::ConstantSP> &attributes) {
             // handle GIL
@@ -1949,12 +2195,36 @@ public:
             ddb::SmartPointer<PyEventScheme> pyScheme = this->schemeMap_[name];
             callback(pyScheme->createEvent(attributes));
         };
-        TRY
-        std::vector<ddb::ThreadSP> threads;
-        threads.push_back(client_->subscribe(host, port, ddbHanlder, tableName, actionName, offset, resub, userName, passWord));
-        topicThread_[topic] = threads;
-        keepHandler(topic, std::move(handler));
-        CATCH_EXCEPTION("<Exception> in subscribe: ")
+        try {
+            ddb::ThreadSP thread;
+            {
+                TRY
+                py::gil_scoped_release release;
+                thread = client_->subscribe(host, port, ddbHanlder, tableName, actionName, offset, resub, userName, passWord);
+                CATCH_EXCEPTION("<Exception> in subscribe: ")
+            }
+            std::vector<ddb::ThreadSP> threads;
+            threads.push_back(thread);
+            {
+                ddb::LockGuard<ddb::Mutex> lockGuard(&mutex_);
+                inFlightSubscribes_.erase(topic);
+                topicThread_[topic] = threads;
+                keepHandler(topic, std::move(handler));
+            }
+        } catch (...) {
+            dropInFlight();
+            throw;
+        }
+        {
+            py::gil_scoped_release release;
+            client_->completeInitialConnect(topic);
+        }
+    }
+    py::dict getSubscriptionStatus(const std::string &host, int port, const std::string &tableName, const std::string &actionName) {
+        return getSubscriptionStatusImpl(client_, host, port, tableName, actionName);
+    }
+    py::dict getSubscriptionStatuses() {
+        return getSubscriptionStatusesImpl(client_);
     }
     void unsubscribe(
         const std::string &host,
@@ -2064,7 +2334,8 @@ PYBIND11_MODULE(_dolphindbcpp, m) {
             py::arg("pickleTableToList") = py::none(),
             py::arg("priority") = py::none(),
             py::arg("parallelism") = py::none(),
-            py::arg("disableDecimal") = py::none()
+            py::arg("disableDecimal") = py::none(),
+            py::arg("compress") = py::none()
         )
         .def("isFinished",(bool(DBConnectionPoolImpl::*)(int)) & DBConnectionPoolImpl::isFinished)
         .def("getData",(py::object(DBConnectionPoolImpl::*)(int)) & DBConnectionPoolImpl::getData)
@@ -2079,18 +2350,21 @@ PYBIND11_MODULE(_dolphindbcpp, m) {
         .def("run", &PyDBConnection::run, py::arg("script"), py::kw_only(), py::arg("clearMemory") = py::none(),
              py::arg("pickleTableToList") = py::none(), py::arg("priority") = py::none(),
              py::arg("parallelism") = py::none(), py::arg("disableDecimal") = py::none(),
-             py::arg("withTableSchema") = py::none(), py::arg("arrayVectorToColumns") = false)
+             py::arg("withTableSchema") = py::none(), py::arg("arrayVectorToColumns") = false,
+             py::arg("compress") = py::none())
         .def("exec", &PyDBConnection::exec, py::arg("script"), py::kw_only(), py::arg("clearMemory") = py::none(),
              py::arg("pickleTableToList") = py::none(), py::arg("priority") = py::none(),
              py::arg("parallelism") = py::none(), py::arg("disableDecimal") = py::none(),
-             py::arg("withTableSchema") = py::none(), py::arg("arrayVectorToColumns") = false)
+             py::arg("withTableSchema") = py::none(), py::arg("arrayVectorToColumns") = false,
+             py::arg("compress") = py::none())
         .def("call", &PyDBConnection::call, py::arg("script"), py::kw_only(), py::arg("clearMemory") = py::none(),
              py::arg("pickleTableToList") = py::none(), py::arg("priority") = py::none(),
              py::arg("parallelism") = py::none(), py::arg("disableDecimal") = py::none(),
-             py::arg("withTableSchema") = py::none(), py::arg("arrayVectorToColumns") = false)
+             py::arg("withTableSchema") = py::none(), py::arg("arrayVectorToColumns") = false,
+             py::arg("compress") = py::none())
         .def("runBlock", &PyDBConnection::runBlock, py::arg("script"), py::kw_only(),
              py::arg("clearMemory") = py::none(), py::arg("fetchSize") = py::none(), py::arg("priority") = py::none(),
-             py::arg("parallelism") = py::none())
+             py::arg("parallelism") = py::none(), py::arg("compress") = py::none())
         .def("upload", &PyDBConnection::upload)
         // .def_static("disableJobCancellation", &SessionImpl::disableJobCancellation)
         .def_static("enableJobCancellation", &PyDBConnection::enableJobCancellation)
@@ -2163,23 +2437,37 @@ PYBIND11_MODULE(_dolphindbcpp, m) {
         .def(py::init<PyDBConnection&, const std::string&, const py::list&, const std::vector<std::string>&, const std::vector<std::string>&>())
         .def("sendEvent", &PyEventSender::sendEvent);
 
+    py::enum_<ddb::SubscribeState>(m, "SubscribeState")
+        .value("Connected", ddb::SubscribeState::Connected)
+        .value("Disconnected", ddb::SubscribeState::Disconnected)
+        .value("Resubscribing", ddb::SubscribeState::Resubscribing)
+        .value("ResubscribeFailed", ddb::SubscribeState::ResubscribeFailed)
+        .export_values();
+
     py::class_<PyEventClient>(m, "EventClient")
-        .def(py::init<const py::list &, const std::vector<std::string> &, const std::vector<std::string> &>())
+        .def(py::init<const py::list &, const std::vector<std::string> &, const std::vector<std::string> &, const py::object &>(),
+             py::arg("eventSchema"), py::arg("eventTimeFields"), py::arg("commonFields"), py::arg("callback") = py::none())
         .def("subscribe", &PyEventClient::subscribe)
         .def("unsubscribe", &PyEventClient::unsubscribe)
-        .def("getSubscriptionTopics", &PyEventClient::getSubscriptionTopics);
+        .def("getSubscriptionTopics", &PyEventClient::getSubscriptionTopics)
+        .def("getSubscriptionStatus", &PyEventClient::getSubscriptionStatus)
+        .def("getSubscriptionStatuses", &PyEventClient::getSubscriptionStatuses);
 
     py::class_<PyThreadedClient>(m, "ThreadedClient")
         .def(py::init<py::dict>())
         .def("subscribe", &PyThreadedClient::subscribe)
         .def("unsubscribe", &PyThreadedClient::unsubscribe)
-        .def("getSubscriptionTopics", &PyThreadedClient::getSubscriptionTopics);
+        .def("getSubscriptionTopics", &PyThreadedClient::getSubscriptionTopics)
+        .def("getSubscriptionStatus", &PyThreadedClient::getSubscriptionStatus)
+        .def("getSubscriptionStatuses", &PyThreadedClient::getSubscriptionStatuses);
 
     py::class_<PyThreadPooledClient>(m, "ThreadPooledClient")
         .def(py::init<py::dict>())
         .def("subscribe", &PyThreadPooledClient::subscribe)
         .def("unsubscribe", &PyThreadPooledClient::unsubscribe)
-        .def("getSubscriptionTopics", &PyThreadPooledClient::getSubscriptionTopics);
+        .def("getSubscriptionTopics", &PyThreadPooledClient::getSubscriptionTopics)
+        .def("getSubscriptionStatus", &PyThreadPooledClient::getSubscriptionStatus)
+        .def("getSubscriptionStatuses", &PyThreadPooledClient::getSubscriptionStatuses);
 
 #ifdef VERSION_INFO
     m.attr("__version__") = VERSION_INFO;

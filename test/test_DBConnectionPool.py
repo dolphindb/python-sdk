@@ -19,6 +19,7 @@ from basic_testing.utils import operateNodes
 from setup.settings import HOST, PORT, USER, PASSWD, HOST_CLUSTER, PORT_DNODE1, PORT_CONTROLLER, USER_CLUSTER, \
     PASSWD_CLUSTER, PORT_DNODE2, PORT_DNODE3
 
+BIG_COMPRESSIBLE_SCRIPT = 'table(take(1, 200000) as a, take("abcdefgh", 200000) as b)'
 
 class TestDBConnectionPool:
     conn = ddb.session(HOST, PORT, USER, PASSWD, enablePickle=False)
@@ -1124,3 +1125,39 @@ class TestDBConnectionPool:
                 tryReconnectNums=1,
                 usePublicName=usePublicName
             )
+class TestDBConnectionPoolRunCompress:
+    def test_dbconnection_pool_run_compress_tri_state(self):
+        """C++ 版 DBConnectionPool.run 支持按次 compress（协程接口）"""
+        import asyncio
+
+        pool = ddb.DBConnectionPool(HOST, PORT, 1, USER, PASSWD)
+        loop = asyncio.new_event_loop()
+        try:
+            for value in (None, True, False):
+                kwargs = {} if value is None else {"compress": value}
+                result = loop.run_until_complete(pool.run("1+1", **kwargs))
+                assert result == 2
+
+            for value in (True, False):
+                kwargs = {} if value is None else {"compress": value}
+                result = loop.run_until_complete(
+                    pool.run(BIG_COMPRESSIBLE_SCRIPT, **kwargs))
+                assert len(result) == 200000
+
+            with pytest.raises(TypeError, match="compress must be None, True or False"):
+                loop.run_until_complete(pool.run("1+1", compress="yes"))
+        finally:
+            pool.shutDown()
+            loop.close()
+    def test_dbconnection_pool_arrow_rejects_compress_true(self):
+        from dolphindb.settings import PROTOCOL_ARROW
+        pool = ddb.DBConnectionPool(HOST, PORT, 1, USER, PASSWD, protocol=PROTOCOL_ARROW)
+        import asyncio
+        loop = asyncio.new_event_loop()
+        try:
+            assert loop.run_until_complete(pool.run("1+1", compress=False)) == 2
+            with pytest.raises(ValueError, match="Arrow protocol does not support compression"):
+                loop.run_until_complete(pool.run("1+1", compress=True))
+        finally:
+            pool.shutDown()
+            loop.close()

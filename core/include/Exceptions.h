@@ -293,6 +293,7 @@ enum TagType : char {
     TT_ControllerNotReady,
     TT_ControllerNotAvail,
     TT_DFSIsNotEnabled,
+    TT_ChunkResolutionException,
 };
 
 TagType parseEnumTagType(const string &msg);

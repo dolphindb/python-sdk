@@ -36,7 +36,16 @@ class TestUpload:
             assert res_type
             res_typestr = conn.run(f"typestr({upstr})==typestr({s})")
             assert res_typestr
+    def test_upload_none_scalar(self):
+        conn = ddb.session(HOST, PORT, USER, PASSWD)
 
+        conn.upload({"scn": None})
+        res = conn.run("scn")
+        assert res is None
+        assert conn.run("type(scn) == type(NULL)")
+        assert conn.run("typestr(scn) == typestr(NULL)")
+
+        conn.close()
     @pytest.mark.parametrize('data_type', DATATYPE, ids=[x.name for x in DATATYPE])
     def test_upload_Vector(self, data_type):
         tmp_s, tmp_p = get_Vector(types=data_type, names="upload")

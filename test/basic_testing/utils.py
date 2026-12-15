@@ -142,20 +142,22 @@ def operateNodes(conn, nodes, operate):
             return all(exec state==state_ from rpc(getControllerAlias(),getClusterPerf) where name in nodes)
         }
     """)
-    if operate.upper() == "STOP":
-        conn.run("stopDataNode", nodes)
-        for i in range(30):
-            if conn.run("check_nodes", 0, nodes):
-                break
-            else:
-                sleep(0.5)
+    stopping = operate.upper() == "STOP"
+    target_state = 0 if stopping else 1
+    conn.run("stopDataNode" if stopping else "startDataNode", nodes)
+    # Slow/loaded machines (e.g. arm CI) may need far more than the old 15s to
+    # reach the target state. Give it up to 120s, and fail loudly instead of
+    # silently continuing with a node that is still down: the following test
+    # would otherwise block forever waiting for data from that node.
+    for _ in range(240):
+        if conn.run("check_nodes", target_state, nodes):
+            break
+        else:
+            sleep(0.5)
     else:
-        conn.run("startDataNode", nodes)
-        for i in range(30):
-            if conn.run("check_nodes", 1, nodes):
-                break
-            else:
-                sleep(0.5)
+        raise RuntimeError(
+            f"Failed to {operate.upper()} data node(s) {nodes} within 120s"
+        )
     sleep(8)
 
 

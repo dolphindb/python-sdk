@@ -151,6 +151,7 @@ class DBConnectionPool(object):
         priority: Optional[int] = None,
         parallelism: Optional[int] = None,
         disableDecimal: Optional[bool] = None,
+        compress: Optional[bool] = None,
     ):
         """Coroutine function.
 
@@ -169,6 +170,7 @@ class DBConnectionPool(object):
             priority : a job priority system with 10 priority levels (0 to 9), allocating thread resources to high-priority jobs and using round-robin allocation for jobs of the same priority. Defaults to 4.
             parallelism : parallelism determines the maximum number of threads to execute a job's tasks simultaneously on a data node; the system optimizes resource utilization by allocating all available threads to a job if there's only one job running and multiple local executors are available. Defaults to 64.
             disableDecimal: whether to convert decimal to double in the result table. True: convert to double, False: return as is. Defaults to False.
+            compress : per-call transport compression override. None (default) uses the pool's compress setting; True or False enables or disables compression for this call only without changing the pool. It affects the response compression request (the server may still return uncompressed data for small or incompressible results; compressed responses only apply to the DDB protocol) and the compression of table arguments sent with this call. Table arguments are compressed only when they already carry per-column compression method metadata; ordinary pandas DataFrames are not compressed on upload. True raises ValueError on an Arrow-protocol pool.
 
         Returns:
             execution result.
@@ -199,6 +201,7 @@ class DBConnectionPool(object):
             priority=priority,
             parallelism=parallelism,
             disableDecimal=disableDecimal,
+            compress=compress,
         )
         while True:
             isFinished = self.pool.isFinished(tid)
@@ -534,8 +537,7 @@ class SimpleDBConnectionPool:
             conn._is_idle = True
             conn._last_used_time = time.time()
             self._idle_conns.add(conn)
-            if len(self._idle_conns) == 1:
-                self._full.notify()
+            self._full.notify()
 
     def close_idle(self):
         with self._condition:

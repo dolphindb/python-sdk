@@ -225,7 +225,7 @@ bool DBConnectionImpl::connect() {
         body.append("login\n" + userId_ + "\n" + pwd_ + "\nfalse");
     string out("API 0 ");
     out.append(Util::convert((int)body.size()));
-    out.append(" / "+ std::to_string(generateRequestFlag())+"_1_" + std::to_string(4) + "_" + std::to_string(2));
+    out.append(" / "+ std::to_string(generateRequestFlag(compress_))+"_1_" + std::to_string(4) + "_" + std::to_string(2));
     out.append(1, '\n');
     out.append(body);
     size_t actualLength;
@@ -337,25 +337,29 @@ void DBConnectionImpl::login() {
         throw IOException("Failed to authenticate the user " + userId_);
 }
 
-ConstantSP DBConnectionImpl::run(const string& script, int priority, int parallelism, int fetchSize, bool clearMemory, long seqNum) {
+ConstantSP DBConnectionImpl::run(const string& script, int priority, int parallelism, int fetchSize, bool clearMemory, long seqNum,
+                                 REQUEST_COMPRESSION compression) {
     vector<ConstantSP> args;
-    return run(script, "script", args, priority, parallelism, fetchSize, clearMemory, seqNum);
+    return run(script, "script", args, priority, parallelism, fetchSize, clearMemory, seqNum, compression);
 }
 
-ConstantSP DBConnectionImpl::run(const string& funcName, vector<ConstantSP>& args, int priority, int parallelism, int fetchSize, bool clearMemory, long seqNum) {
-    return run(funcName, "function", args, priority, parallelism, fetchSize, clearMemory, seqNum);
+ConstantSP DBConnectionImpl::run(const string& funcName, vector<ConstantSP>& args, int priority, int parallelism, int fetchSize, bool clearMemory, long seqNum,
+                                 REQUEST_COMPRESSION compression) {
+    return run(funcName, "function", args, priority, parallelism, fetchSize, clearMemory, seqNum, compression);
 }
 
 py::object DBConnectionImpl::runPy(
     const string &script, int priority,
     int parallelism, int fetchSize, bool clearMemory,
     bool pickleTableToList, bool disableDecimal, bool withTableSchema, long seqNum,
-    const converter::ArrayVectorToColumns &arrayVectorToColumns
+    const converter::ArrayVectorToColumns &arrayVectorToColumns,
+    REQUEST_COMPRESSION compression
 ) {
     vector<RequestArgument> args;
     return runPy(
         script, "script", args, priority, parallelism,
-        fetchSize, clearMemory, REQUEST_FORMAT_AUTO, pickleTableToList, disableDecimal, withTableSchema, seqNum, arrayVectorToColumns
+        fetchSize, clearMemory, REQUEST_FORMAT_AUTO, pickleTableToList, disableDecimal, withTableSchema, seqNum, arrayVectorToColumns,
+        compression
     );
 }
 
@@ -363,7 +367,8 @@ py::object DBConnectionImpl::runPy(
     const string &funcName, vector<ConstantSP> &args, int priority,
     int parallelism, int fetchSize, bool clearMemory,
     bool pickleTableToList, bool disableDecimal, bool withTableSchema, long seqNum,
-    const converter::ArrayVectorToColumns &arrayVectorToColumns
+    const converter::ArrayVectorToColumns &arrayVectorToColumns,
+    REQUEST_COMPRESSION compression
 ) {
     vector<RequestArgument> requestArgs;
     requestArgs.reserve(args.size());
@@ -372,7 +377,8 @@ py::object DBConnectionImpl::runPy(
     }
     return runPy(
         funcName, "function", requestArgs, priority, parallelism,
-        fetchSize, clearMemory, REQUEST_FORMAT_AUTO, pickleTableToList, disableDecimal, withTableSchema, seqNum, arrayVectorToColumns
+        fetchSize, clearMemory, REQUEST_FORMAT_AUTO, pickleTableToList, disableDecimal, withTableSchema, seqNum, arrayVectorToColumns,
+        compression
     );
 }
 
@@ -380,11 +386,13 @@ py::object DBConnectionImpl::runPy(
     const string &funcName, vector<RequestArgument> &args, int priority,
     int parallelism, int fetchSize, bool clearMemory, REQUEST_FORMAT requestFormat,
     bool pickleTableToList, bool disableDecimal, bool withTableSchema, long seqNum,
-    const converter::ArrayVectorToColumns &arrayVectorToColumns
+    const converter::ArrayVectorToColumns &arrayVectorToColumns,
+    REQUEST_COMPRESSION compression
 ) {
     return runPy(
         funcName, "function", args, priority, parallelism, fetchSize, clearMemory,
-        requestFormat, pickleTableToList, disableDecimal, withTableSchema, seqNum, arrayVectorToColumns
+        requestFormat, pickleTableToList, disableDecimal, withTableSchema, seqNum, arrayVectorToColumns,
+        compression
     );
 }
 
@@ -431,7 +439,23 @@ ConstantSP DBConnectionImpl::upload(vector<string>& names, vector<ConstantSP>& o
     return run(varNames, "variable", objs);
 }
 
-long DBConnectionImpl::generateRequestFlag(bool clearSessionMemory, REQUEST_FORMAT requestFormat,
+bool DBConnectionImpl::resolveCompress(REQUEST_COMPRESSION mode) const {
+    switch (mode) {
+        case REQUEST_COMPRESSION_DEFAULT:
+            return compress_;
+        case REQUEST_COMPRESSION_ENABLED:
+            if (protocol_ == PROTOCOL_ARROW) {
+                throw RuntimeException("The Arrow protocol does not support compression.");
+            }
+            return true;
+        case REQUEST_COMPRESSION_DISABLED:
+            return false;
+        default:
+            throw RuntimeException("Invalid request compression mode " + std::to_string(static_cast<int>(mode)));
+    }
+}
+
+long DBConnectionImpl::generateRequestFlag(bool compress, bool clearSessionMemory, REQUEST_FORMAT requestFormat,
                                            bool pickleTableToList, bool disableDecimal) {
     long flag = 32; //32 API client
     if (asynTask_) {
@@ -449,7 +473,7 @@ long DBConnectionImpl::generateRequestFlag(bool clearSessionMemory, REQUEST_FORM
         }
     }
     else if (effectiveFormat == REQUEST_FORMAT_DDB) {
-        if (compress_)
+        if (compress)
             flag += 64;
     }
     else if (effectiveFormat == REQUEST_FORMAT_ARROW) {
@@ -486,8 +510,10 @@ long DBConnectionImpl::generateRequestFlag(bool clearSessionMemory, REQUEST_FORM
 }
 
 ConstantSP DBConnectionImpl::run(const string& script, const string& scriptType, vector<ConstantSP>& args,
-            int priority, int parallelism, int fetchSize, bool clearMemory, long seqNum) {
+            int priority, int parallelism, int fetchSize, bool clearMemory, long seqNum,
+            REQUEST_COMPRESSION compression) {
     DLOG("run1",script,"start");
+    bool requestCompress = resolveCompress(compression);
     if (!isConnected_)
         throw IOException("Couldn't send script/function to the remote host because the connection has been closed");
 
@@ -506,7 +532,7 @@ ConstantSP DBConnectionImpl::run(const string& script, const string& scriptType,
     }
     string out("API2 " + sessionId_ + " ");
     out.append(Util::convert((int)body.size()));
-    out.append(" / " + std::to_string(generateRequestFlag(clearMemory, REQUEST_FORMAT_DDB)) + "_1_" + std::to_string(priority) + "_" + std::to_string(parallelism));
+    out.append(" / " + std::to_string(generateRequestFlag(requestCompress, clearMemory, REQUEST_FORMAT_DDB)) + "_1_" + std::to_string(priority) + "_" + std::to_string(parallelism));
     out.append("__" + std::to_string(fetchSize));
     out.append(formatSeqNoSuffix(runClientId_, seqNum));
     out.append(1, '\n');
@@ -526,7 +552,7 @@ ConstantSP DBConnectionImpl::run(const string& script, const string& scriptType,
         ConstantMarshallFactory marshallFactory(outStream);
         bool enableCompress = false;
         for (size_t i = 0; i < argCount; ++i) {
-            enableCompress = (args[i]->getForm() == DATA_FORM::DF_TABLE) ? compress_ : false;
+            enableCompress = (args[i]->getForm() == DATA_FORM::DF_TABLE) ? requestCompress : false;
             ConstantMarshall* marshall = marshallFactory.getConstantMarshall(args[i]->getForm());
             if (i == 0)
                 marshall->start(out.c_str(), out.size(), args[i], true, enableCompress, ret);
@@ -657,8 +683,10 @@ py::object DBConnectionImpl::runPy(
     const string &script, const string &scriptType, vector<RequestArgument> &args,
     int priority, int parallelism, int fetchSize, bool clearMemory,
     REQUEST_FORMAT requestFormat, bool pickleTableToList, bool disableDecimal, bool withTableSchema, long seqNum,
-    const converter::ArrayVectorToColumns &arrayVectorToColumns
+    const converter::ArrayVectorToColumns &arrayVectorToColumns,
+    REQUEST_COMPRESSION compression
 ) {
+    bool requestCompress = resolveCompress(compression);
     if (arrayVectorToColumns.enabled()) {
         if (protocol_ != PROTOCOL_DDB || asynTask_ || fetchSize != 0 || pickleTableToList ||
             resolveRequestFormat(protocol_, requestFormat) != REQUEST_FORMAT_DDB || withTableSchema) {
@@ -686,10 +714,10 @@ py::object DBConnectionImpl::runPy(
     }
     string out("API2 " + sessionId_ + " ");
     out.append(Util::convert((int)body.size()));
-    long flag = generateRequestFlag(clearMemory, requestFormat, pickleTableToList, disableDecimal);
+    long flag = generateRequestFlag(requestCompress, clearMemory, requestFormat, pickleTableToList, disableDecimal);
     DLOG("runPy flag: ", flag);
     DLOG("protocol: ", protocol_, " pickleTableToList: ", pickleTableToList);
-    DLOG("compress: ", compress_, " parser: ", parser_, " disableDecimal: ", disableDecimal);
+    DLOG("compress: ", requestCompress, " parser: ", parser_, " disableDecimal: ", disableDecimal);
     out.append(" / " + std::to_string(flag) + "_1_" + std::to_string(priority) + "_" + std::to_string(parallelism));
     out.append("__" + std::to_string(fetchSize));
     out.append(formatSeqNoSuffix(runClientId_, seqNum));
@@ -720,7 +748,7 @@ py::object DBConnectionImpl::runPy(
                 ret = OK;
             } else {
                 ConstantSP &constantArg = args[i].constant;
-                bool enableCompress = (constantArg->getForm() == DATA_FORM::DF_TABLE) ? compress_ : false;
+                bool enableCompress = (constantArg->getForm() == DATA_FORM::DF_TABLE) ? requestCompress : false;
                 ConstantMarshall* marshall = marshallFactory.getConstantMarshall(constantArg->getForm());
                 if (!requestHeaderWritten) {
                     marshall->start(out.c_str(), out.size(), constantArg, true, enableCompress, ret);

@@ -1,5 +1,8 @@
+import dataclasses
 from abc import ABC, abstractmethod
+from threading import Condition
 from typing import final, overload
+import weakref
 
 import numpy as np
 from pydantic import Field, model_validator
@@ -43,10 +46,12 @@ class StreamDeserializer(object):
         )
 
 
-# class SubscribeState:
-#     Connected = 0
-#     Disconnected = 1
-#     Resubscribing = 2
+SubscribeState = ddbcpp.SubscribeState
+
+SubscribeCallback = Callable[
+    ["SubscribeState", "SubscribeInfo", Optional[str]],
+    Optional[bool],
+]
 
 
 @dataclass
@@ -74,9 +79,26 @@ class SubscribeInfo:
         return self
 
 
+@dataclasses.dataclass
+class SubscribeStatus:
+    """Local snapshot of one subscription's lifecycle state.
+
+    Attributes:
+        info : the subscription identity as originally passed to subscribe.
+        state : current SubscribeState.
+        last_error : text of the most recent disconnection or resubscription
+            failure; empty/None while Connected.
+        reconnect_attempts : number of failed resubscription attempts since the
+            last successful (re)connection.
+    """
+    info: SubscribeInfo
+    state: "SubscribeState"
+    last_error: Optional[str] = None
+    reconnect_attempts: int = 0
+
+
 class StreamingClientConfig(CustomBaseModel):
-    # callback: Optional[Callable[[SubscribeState, SubscribeInfo], None]] = None
-    pass
+    callback: Optional[SubscribeCallback] = None
 
 
 class StreamDeserializerAnnotated(AnnotatedTemplate[StreamDeserializer], StreamDeserializer):
@@ -124,6 +146,61 @@ class SubscriptionConfig(CustomBaseModel):
 class StreamingClient(ABC):
     _cpp: Any
 
+    def __init__(self):
+        self._cpp = None
+        self._cleanup_condition = Condition()
+        self._active_calls = 0
+        self._cleanup_finalizer = None
+
+    @staticmethod
+    def _finalize_client(client_ref):
+        client = client_ref()
+        if client is not None:
+            client._cleanup()
+
+    def _set_cpp(self, cpp):
+        self._cpp = cpp
+        # A bound method would keep self alive through the finalizer registry.
+        self._cleanup_finalizer = weakref.finalize(
+            self, StreamingClient._finalize_client, weakref.ref(self)
+        )
+
+    def _call_cpp(self, method_name, *args, **kwargs):
+        with self._cleanup_condition:
+            cpp = self._cpp
+            if cpp is None:
+                raise RuntimeError("streaming client has been closed")
+            self._active_calls += 1
+        try:
+            return getattr(cpp, method_name)(*args, **kwargs)
+        finally:
+            # Also clear this reference from any retained exception traceback
+            # before allowing cleanup to destroy the native client.
+            del cpp
+            with self._cleanup_condition:
+                self._active_calls -= 1
+                if self._active_calls == 0:
+                    self._cleanup_condition.notify_all()
+
+    def _cleanup(self):
+        with self._cleanup_condition:
+            cpp = self._cpp
+            if cpp is None:
+                return
+            self._cpp = None
+            finalizer = self._cleanup_finalizer
+            self._cleanup_finalizer = None
+            if finalizer is not None:
+                finalizer.detach()
+            while self._active_calls:
+                self._cleanup_condition.wait()
+        # Native destruction joins callbacks, which must remain free to acquire
+        # the GIL and reenter the wrapper without holding this object's lock.
+        del cpp
+
+    def __del__(self):
+        self._cleanup()
+
     @abstractmethod
     def subscribe(self, *args, **kwargs): ...
 
@@ -150,11 +227,11 @@ class StreamingClient(ABC):
         return self._unsubscribe_internal(subscribe_info)
 
     def _unsubscribe_internal(self, info: SubscribeInfo):
-        self._cpp.unsubscribe(info.host, info.port, info.table_name, info.action_name)
+        return self._call_cpp("unsubscribe", info.host, info.port, info.table_name, info.action_name)
 
     @property
     def topics(self) -> List[SubscribeInfo]:
-        topics = self._cpp.getSubscriptionTopics()
+        topics = self._call_cpp("getSubscriptionTopics")
         res = []
         for topic_str in topics:
             topic = SubscribeInfo.parse(topic_str)
@@ -163,7 +240,50 @@ class StreamingClient(ABC):
 
     @property
     def topic_strs(self) -> List[str]:
-        return self._cpp.getSubscriptionTopics()
+        return self._call_cpp("getSubscriptionTopics")
+
+    @staticmethod
+    def _assemble_status(d: Dict[str, Any]) -> SubscribeStatus:
+        info = SubscribeInfo(
+            host=d["host"], port=d["port"],
+            table_name=d["table_name"], action_name=d["action_name"],
+        )
+        return SubscribeStatus(
+            info=info,
+            state=d["state"],
+            last_error=d["last_error"],
+            reconnect_attempts=d["reconnect_attempts"],
+        )
+
+    @final
+    @overload
+    def get_subscription_status(self, host: str, port: int, table_name: str, action_name: str = DEFAULT_ACTION_NAME) -> SubscribeStatus: ...
+
+    @final
+    @overload
+    def get_subscription_status(self, subscribe_info: SubscribeInfo) -> SubscribeStatus: ...
+
+    @final
+    @dispatcher
+    def get_subscription_status(self, *args, **kwargs):
+        raise TypeError("Invalid arguments for get_subscription_status method.")
+
+    @get_subscription_status.register
+    def _(self, host: str, port: int, table_name: str, action_name: str = DEFAULT_ACTION_NAME) -> SubscribeStatus:
+        return self._get_subscription_status_internal(SubscribeInfo(host, port, table_name, action_name))
+
+    @get_subscription_status.register
+    def _(self, subscribe_info: SubscribeInfo) -> SubscribeStatus:
+        return self._get_subscription_status_internal(subscribe_info)
+
+    def _get_subscription_status_internal(self, info: SubscribeInfo) -> SubscribeStatus:
+        d = self._call_cpp("getSubscriptionStatus", info.host, info.port, info.table_name, info.action_name)
+        return self._assemble_status(d)
+
+    @property
+    def subscription_statuses(self) -> Dict[str, SubscribeStatus]:
+        raw = self._call_cpp("getSubscriptionStatuses")
+        return {k: self._assemble_status(v) for k, v in raw.items()}
 
 
 class ThreadedStreamingClientConfig(StreamingClientConfig):
@@ -172,8 +292,9 @@ class ThreadedStreamingClientConfig(StreamingClientConfig):
 
 class ThreadedClient(StreamingClient):
     def __init__(self, config: ThreadedStreamingClientConfig = None, **kwargs):
+        super().__init__()
         config = organize_config(ThreadedStreamingClientConfig, config, kwargs)
-        self._cpp = ddbcpp.ThreadedClient(config.model_dump())
+        self._set_cpp(ddbcpp.ThreadedClient(config.model_dump()))
 
     @overload
     def subscribe(
@@ -234,7 +355,7 @@ class ThreadedClient(StreamingClient):
             if config.stream_deserializer
             else None
         )
-        topic_str = self._cpp.subscribe(d)
+        topic_str = self._call_cpp("subscribe", d)
         return SubscribeInfo.parse(topic_str)
 
 
@@ -244,8 +365,9 @@ class ThreadPooledStreamingClientConfig(ThreadedStreamingClientConfig):
 
 class ThreadPooledClient(StreamingClient):
     def __init__(self, config: ThreadPooledStreamingClientConfig = None, **kwargs):
+        super().__init__()
         config = organize_config(ThreadPooledStreamingClientConfig, config, kwargs)
-        self._cpp = ddbcpp.ThreadPooledClient(config.model_dump())
+        self._set_cpp(ddbcpp.ThreadPooledClient(config.model_dump()))
 
     @overload
     def subscribe(
@@ -303,5 +425,5 @@ class ThreadPooledClient(StreamingClient):
         d = config.model_dump()
         d['stream_deserializer'] = config.stream_deserializer.cpp \
             if config.stream_deserializer else None
-        topic_str = self._cpp.subscribe(d)
+        topic_str = self._call_cpp("subscribe", d)
         return SubscribeInfo.parse(topic_str)

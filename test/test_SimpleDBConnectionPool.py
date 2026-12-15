@@ -4,6 +4,7 @@ import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor, wait
 from unittest.mock import patch
+import dolphindb as ddb
 
 import pandas as pd
 import pytest
@@ -21,8 +22,10 @@ from pydantic import ValidationError
 
 from basic_testing.prepare import PYTHON_VERSION
 from setup.settings import HOST, PORT, USER, PASSWD, HOST_CLUSTER, PORT_DNODE1, PORT_DNODE2, USER_CLUSTER, \
-    PASSWD_CLUSTER
+    PASSWD_CLUSTER, PORT_CONTROLLER
+from setup.proxy import measure_down_bytes
 
+BIG_COMPRESSIBLE_SCRIPT = 'table(take(1, 200000) as a, take("abcdefgh", 200000) as b)'
 
 @pytest.fixture
 def pool_config():
@@ -1617,3 +1620,203 @@ class TestSimpleDBConnectionPoolConfig:
         assert config.max_pool_size == 12
         assert config.idle_timeout == 45000
         assert config.check_interval == 12000
+
+
+class TestSimpleDBConnectionPoolWaiterWakeup:
+
+    POOL_HOST = HOST_CLUSTER
+    POOL_PORT = PORT_CONTROLLER
+    POOL_USER = USER_CLUSTER
+    POOL_PASSWD = PASSWD_CLUSTER
+
+    MAX_POOL_SIZE = 5
+    WAITER_COUNT = 4
+    ACQUIRE_TIMEOUT_MS = 3000
+    ROUNDS = 3
+
+    def _new_pool(self, min_size=1, max_size=None):
+        return SimpleDBConnectionPool(config=dict(
+            host=self.POOL_HOST,
+            port=self.POOL_PORT,
+            userId=self.POOL_USER,
+            password=self.POOL_PASSWD,
+            min_pool_size=min_size,
+            max_pool_size=max_size or self.MAX_POOL_SIZE,
+            idle_timeout=60000,
+            check_interval=60000,
+        ))
+
+    @staticmethod
+    def _run_waiters(pool, count, timeout_ms):
+        barrier = threading.Barrier(count + 1)
+        results = []
+        lock = threading.Lock()
+
+        def waiter():
+            barrier.wait()
+            try:
+                conn = pool.acquire(timeout=timeout_ms)
+                with lock:
+                    results.append((time.time(), None))
+                time.sleep(0.2)
+                pool.release(conn)
+            except Exception as e:
+                with lock:
+                    results.append((time.time(), e))
+
+        threads = [threading.Thread(target=waiter) for _ in range(count)]
+        for t in threads:
+            t.start()
+        barrier.wait()
+        time.sleep(0.5)
+        return threads, results, lock
+
+    @staticmethod
+    def _split(results, release_start):
+        errors = [err for _cost, err in results if err is not None]
+        waits = sorted(cost - release_start for cost, err in results if err is None)
+        return errors, waits
+    def test_acquire_wakes_all_waiters_when_multiple_connections_released(self):
+
+        pool = self._new_pool()
+        timeout_sec = self.ACQUIRE_TIMEOUT_MS / 1000.0
+        try:
+            for round_no in range(self.ROUNDS):
+                holding = [pool.acquire(timeout=self.ACQUIRE_TIMEOUT_MS)
+                           for _ in range(self.MAX_POOL_SIZE)]
+                assert pool.idle_count == 0
+                assert pool.active_count == self.MAX_POOL_SIZE
+
+                threads, results, _lock = self._run_waiters(
+                    pool, self.WAITER_COUNT, self.ACQUIRE_TIMEOUT_MS)
+                assert pool.idle_count == 0
+                assert pool.active_count == self.MAX_POOL_SIZE
+
+                release_start = time.time()
+                for conn in holding:
+                    pool.release(conn)
+                assert pool.idle_count == self.MAX_POOL_SIZE
+
+                for t in threads:
+                    t.join(timeout_sec + 10)
+
+                errors, waits = self._split(results, release_start)
+
+                assert not errors, "第 %d 轮有等待者 acquire 失败: %r" % (round_no + 1, errors)
+                assert len(waits) == self.WAITER_COUNT, (
+                    "第 %d 轮只有 %d/%d 个等待者返回"
+                    % (round_no + 1, len(waits), self.WAITER_COUNT)
+                )
+
+                assert waits[-1] < timeout_sec * 0.5, (
+                    "第 %d 轮最慢的等待者归还后仍等了 %.3fs（acquire timeout=%.1fs）。"
+                    "多个连接连续归还时空闲连接数已 >1，但等待者未被唤醒，"
+                    "一直睡到超时才返回。各等待者耗时(s): %r"
+                    % (round_no + 1, waits[-1], timeout_sec, [round(w, 3) for w in waits])
+                )
+
+                deadline = time.time() + 5
+                while time.time() < deadline and pool.idle_count != self.MAX_POOL_SIZE:
+                    time.sleep(0.05)
+                assert pool.idle_count == self.MAX_POOL_SIZE, (
+                    "第 %d 轮结束后空闲连接数 %d != %d"
+                    % (round_no + 1, pool.idle_count, self.MAX_POOL_SIZE)
+                )
+        finally:
+            pool.shutdown()
+
+    @pytest.mark.parametrize("release_count", [2, 3, 5])
+    def test_acquire_wakes_waiter_for_each_released_connection(self, release_count):
+
+        pool = self._new_pool()
+        timeout_sec = self.ACQUIRE_TIMEOUT_MS / 1000.0
+        try:
+            holding = [pool.acquire(timeout=self.ACQUIRE_TIMEOUT_MS)
+                       for _ in range(self.MAX_POOL_SIZE)]
+
+            threads, results, _lock = self._run_waiters(
+                pool, release_count, self.ACQUIRE_TIMEOUT_MS)
+
+            release_start = time.time()
+            for conn in holding[:release_count]:
+                pool.release(conn)
+
+            for t in threads:
+                t.join(timeout_sec + 10)
+
+            errors, waits = self._split(results, release_start)
+
+            assert not errors, "归还 %d 个连接后有等待者失败: %r" % (release_count, errors)
+            assert len(waits) == release_count, (
+                "归还 %d 个连接，但只有 %d 个等待者返回" % (release_count, len(waits))
+            )
+            assert waits[-1] < timeout_sec * 0.5, (
+                "归还 %d 个连接后，最慢的等待者仍等了 %.3fs（timeout=%.1fs）。"
+                "空闲连接数已 >1 但等待者未被唤醒。各等待者耗时(s): %r"
+                % (release_count, waits[-1], timeout_sec, [round(w, 3) for w in waits])
+            )
+
+            for conn in holding[release_count:]:
+                pool.release(conn)
+        finally:
+            pool.shutdown()
+class TestSimpleDBconnectionPoolRunCompress:
+    def _new_simple_pool(self, proxy_port):
+        return ddb.SimpleDBConnectionPool(config=dict(
+            host="127.0.0.1",
+            port=proxy_port,
+            userId=USER,
+            password=PASSWD,
+            min_pool_size=1,
+            max_pool_size=1,
+            idle_timeout=60000,
+            check_interval=60000,
+        ))
+
+    def test_simple_pool_run_compress_tri_state(self, proxy):
+        pool = self._new_simple_pool(proxy.port)
+        try:
+            conn = pool.acquire(timeout=10000)
+            try:
+                conn.run(BIG_COMPRESSIBLE_SCRIPT)
+                time.sleep(0.2)
+
+                _r, inherit = measure_down_bytes(
+                    proxy, lambda kw: conn.run(BIG_COMPRESSIBLE_SCRIPT, **kw))
+                _r, on = measure_down_bytes(
+                    proxy, lambda kw: conn.run(BIG_COMPRESSIBLE_SCRIPT, **kw), compress=True)
+                _r, off = measure_down_bytes(
+                    proxy, lambda kw: conn.run(BIG_COMPRESSIBLE_SCRIPT, **kw), compress=False)
+
+                assert on < off * 0.5, (
+                    "连接池连接按次 compress=True(%d) 应远小于 False(%d)" % (on, off)
+                )
+                assert inherit == off, (
+                    "连接池按次不传 compress 时应沿用池的 compress 设置，"
+                    "继承值(%d) 与 False(%d) 不一致" % (inherit, off)
+                )
+
+                with pytest.raises(TypeError, match="compress must be None, True or False"):
+                    conn.run("1+1", compress=1)
+            finally:
+                conn.release()
+        finally:
+            pool.shutdown()
+
+    def test_simple_pool_compress_true_level_keeps_working(self):
+        pool = ddb.SimpleDBConnectionPool(config=dict(
+            host=HOST, port=PORT, userId=USER, password=PASSWD,
+            min_pool_size=1, max_pool_size=1,
+            idle_timeout=60000, check_interval=60000, compress=True,
+        ))
+        try:
+            conn = pool.acquire(timeout=10000)
+            try:
+                assert conn.run("1+1") == 2
+                assert conn.run("1+1", compress=False) == 2
+                assert conn.run("1+1", compress=True) == 2
+                assert len(conn.run(BIG_COMPRESSIBLE_SCRIPT, compress=False)) == 200000
+            finally:
+                conn.release()
+        finally:
+            pool.shutdown()

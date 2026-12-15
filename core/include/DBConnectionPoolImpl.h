@@ -11,16 +11,18 @@ public:
     struct Task{
         Task(const string& sc = "", int id = 0, int pr = 4, int pa = 64, bool clearM = false,
                 bool isPy = false, bool pickleTableToL = false, bool disableDec = false,
-                REQUEST_FORMAT reqFormat = REQUEST_FORMAT_AUTO)
+                REQUEST_FORMAT reqFormat = REQUEST_FORMAT_AUTO,
+                REQUEST_COMPRESSION compression_ = REQUEST_COMPRESSION_DEFAULT)
                 : script(sc), identity(id), priority(pr), parallelism(pa), clearMemory(clearM)
                 , isPyTask(isPy), pickleTableToList(pickleTableToL), disableDecimal(disableDec),
-                  requestFormat(reqFormat){}
+                  requestFormat(reqFormat), compression(compression_){}
         Task(const string& function, const std::vector<RequestArgument>& args, int id = 0, int pr = 4, int pa = 64, bool clearM = false,
                 bool isPy = false, bool pickleTableToL = false, bool disableDec = false,
-                REQUEST_FORMAT reqFormat = REQUEST_FORMAT_AUTO)
+                REQUEST_FORMAT reqFormat = REQUEST_FORMAT_AUTO,
+                REQUEST_COMPRESSION compression_ = REQUEST_COMPRESSION_DEFAULT)
                 : script(function), arguments(args), identity(id), priority(pr), parallelism(pa), clearMemory(clearM)
                 , isPyTask(isPy), pickleTableToList(pickleTableToL), disableDecimal(disableDec),
-                  requestFormat(reqFormat){ isFunc = true; }
+                  requestFormat(reqFormat), compression(compression_){ isFunc = true; }
         string script;
         std::vector<RequestArgument> arguments;
         int identity;
@@ -32,6 +34,7 @@ public:
         bool pickleTableToList = false;
         bool disableDecimal = false;
         REQUEST_FORMAT requestFormat = REQUEST_FORMAT_AUTO;
+        REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT;
     };
 
     DBConnectionPoolImpl(const string &hostName, int port, int threadNum = 10, const string &userId = "",
@@ -91,11 +94,13 @@ public:
         const string& script, int identity,
         int priority = 4, int parallelism = 64,
         int  /*fetchSize*/ = 0, bool clearMemory = false,
-        bool pickleTableToList = false, bool disableDecimal = false
+        bool pickleTableToList = false, bool disableDecimal = false,
+        REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT
     ){
         queue_->push(Task(
             script, identity, priority, parallelism,
-            clearMemory, true, pickleTableToList, disableDecimal
+            clearMemory, true, pickleTableToList, disableDecimal,
+            REQUEST_FORMAT_AUTO, compression
         ));
         taskStatus_.setResult(identity, TaskStatusMgmt::Result());
     }
@@ -104,7 +109,8 @@ public:
         const string& functionName, const vector<ConstantSP>& args, int identity,
         int priority = 4, int parallelism = 64,
         int  /*fetchSize*/ = 0, bool clearMemory = false,
-        bool pickleTableToList = false, bool disableDecimal = false
+        bool pickleTableToList = false, bool disableDecimal = false,
+        REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT
     ){
         std::vector<RequestArgument> requestArgs;
         requestArgs.reserve(args.size());
@@ -113,7 +119,8 @@ public:
         }
         queue_->push(Task(
             functionName, requestArgs, identity, priority, parallelism,
-            clearMemory, true, pickleTableToList, disableDecimal
+            clearMemory, true, pickleTableToList, disableDecimal,
+            REQUEST_FORMAT_AUTO, compression
         ));
         taskStatus_.setResult(identity, TaskStatusMgmt::Result());
     }
@@ -123,11 +130,12 @@ public:
         int priority = 4, int parallelism = 64,
         int  /*fetchSize*/ = 0, bool clearMemory = false,
         REQUEST_FORMAT requestFormat = REQUEST_FORMAT_AUTO,
-        bool pickleTableToList = false, bool disableDecimal = false
+        bool pickleTableToList = false, bool disableDecimal = false,
+        REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT
     ){
         queue_->push(Task(
             functionName, args, identity, priority, parallelism,
-            clearMemory, true, pickleTableToList, disableDecimal, requestFormat
+            clearMemory, true, pickleTableToList, disableDecimal, requestFormat, compression
         ));
         taskStatus_.setResult(identity, TaskStatusMgmt::Result());
     }

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <memory>
 #include <chrono>
+#include <atomic>
 #include <cstring>
 #include <functional>
 
@@ -107,14 +108,16 @@ public:
 	 * the function returns a void object. If error is raised on the server, the function throws an
 	 * exception.
 	 */
-	ConstantSP run(const string& script, int priority=4, int parallelism=64, int fetchSize=0, bool clearMemory = false);
+	ConstantSP run(const string& script, int priority=4, int parallelism=64, int fetchSize=0, bool clearMemory = false,
+		REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
 
 	/**
 	 * Run the given function on the DolphinDB server using the local objects as the arguments
 	 * for the function and return the result to the client. If nothing returns, the function
 	 * returns a void object. If error is raised on the server, the function throws an exception.
 	 */
-	ConstantSP run(const string& funcName, vector<ConstantSP>& args, int priority=4, int parallelism=64, int fetchSize=0, bool clearMemory = false);
+	ConstantSP run(const string& funcName, vector<ConstantSP>& args, int priority=4, int parallelism=64, int fetchSize=0, bool clearMemory = false,
+		REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
 
 	/**
 	 * upload a local object to the DolphinDB server and assign the given name in the session.
@@ -147,17 +150,20 @@ public:
 		const string& script, int priority=4, int parallelism=64,
 		int fetchSize=0, bool clearMemory=false,
 		bool pickleTableToList=false, bool disableDecimal=false, bool withTableSchema = false,
-        const converter::ArrayVectorToColumns &arrayVectorToColumns = {});
+        const converter::ArrayVectorToColumns &arrayVectorToColumns = {},
+		REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
 	py::object runPy(
 		const string& funcName, vector<ConstantSP>& args, int priority=4, int parallelism=64,
 		int fetchSize=0, bool clearMemory=false,
 		bool pickleTableToList=false, bool disableDecimal=false, bool withTableSchema = false,
-        const converter::ArrayVectorToColumns &arrayVectorToColumns = {});
+        const converter::ArrayVectorToColumns &arrayVectorToColumns = {},
+		REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
 	py::object runPy(
 		const string& funcName, vector<RequestArgument>& args, int priority=4, int parallelism=64,
 		int fetchSize=0, bool clearMemory=false, REQUEST_FORMAT requestFormat = REQUEST_FORMAT_AUTO,
 		bool pickleTableToList=false, bool disableDecimal=false, bool withTableSchema = false,
-        const converter::ArrayVectorToColumns &arrayVectorToColumns = {});
+        const converter::ArrayVectorToColumns &arrayVectorToColumns = {},
+		REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
 	py::object uploadPy(vector<string>& names, vector<RequestArgument>& objs,
 		REQUEST_FORMAT requestFormat = REQUEST_FORMAT_AUTO);
 	void setTimeout(int netTimeout, int timeout);
@@ -236,7 +242,8 @@ private:
 	int lastConnNodeIndex_;
 	PARSER_TYPE parser_;
 	PROTOCOL protocol_;
-	bool reconnect_, closed_;
+	bool reconnect_;
+	std::atomic<bool> closed_;
 	bool msg_;
 	int tryReconnectNums_;
 	long runSeqNo_;
@@ -288,18 +295,21 @@ public:
 		const string& script, int identity,
 		int priority=4, int parallelism=64,
 		int fetchSize=0, bool clearMemory = false,
-		bool pickleTableToList=false, bool disableDecimal=false);
+		bool pickleTableToList=false, bool disableDecimal=false,
+		REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
 	void runPy(
 		const string& functionName, const vector<ConstantSP>& args,
 		int identity, int priority=4, int parallelism=64,
 		int fetchSize=0, bool clearMemory = false,
-		bool pickleTableToList=false, bool disableDecimal=false);
+		bool pickleTableToList=false, bool disableDecimal=false,
+		REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
 	void runPy(
 		const string& functionName, const vector<RequestArgument>& args,
 		int identity, int priority=4, int parallelism=64,
 		int fetchSize=0, bool clearMemory = false,
 		REQUEST_FORMAT requestFormat = REQUEST_FORMAT_AUTO,
-		bool pickleTableToList=false, bool disableDecimal=false);
+		bool pickleTableToList=false, bool disableDecimal=false,
+		REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
 	py::object getPyData(int identity);
 	vector<string> getSessionId();
 	PROTOCOL getProtocol() const;

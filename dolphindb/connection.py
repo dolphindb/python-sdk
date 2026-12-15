@@ -248,6 +248,7 @@ class DBConnection:
         fetch_size: Optional[int] = None,
         disable_decimal: bool = False,
         array_vector_to_columns: Union[bool, Dict[str, int]] = False,
+        compress: Optional[bool] = None,
     ) -> Any:
         """Execute script.
 
@@ -310,6 +311,7 @@ class DBConnection:
                     fetchSize=fetch_size,
                     priority=priority,
                     parallelism=parallelism,
+                    compress=compress,
                 ), self
             )
         return self.cpp.exec(
@@ -320,6 +322,7 @@ class DBConnection:
             parallelism=parallelism,
             disableDecimal=disable_decimal,
             arrayVectorToColumns=array_vector_to_columns,
+            compress=compress,
         )
 
     def _exec_with_table_schema(
@@ -360,6 +363,7 @@ class DBConnection:
         parallelism: int = 64,
         disable_decimal: bool = False,
         array_vector_to_columns: Union[bool, Dict[str, int]] = False,
+        compress: Optional[bool] = None,
     ) -> Any:
         """Execute function.
 
@@ -421,6 +425,7 @@ class DBConnection:
             parallelism=parallelism,
             disableDecimal=disable_decimal,
             arrayVectorToColumns=array_vector_to_columns,
+            compress=compress,
         )
 
     def _call_with_table_schema(

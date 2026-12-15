@@ -6,7 +6,8 @@ from _pytest.outcomes import Skipped
 
 from basic_testing.prepare import PYTHON_VERSION, FREE_THREADING
 from setup.settings import HOST_REPORT, PORT_REPORT, USER_REPORT, PASSWD_REPORT, REPORT
-
+from setup.proxy import ByteCountingProxy
+from setup.settings import HOST, PORT
 
 if REPORT:
     conn = ddb.Session(HOST_REPORT, PORT_REPORT, USER_REPORT, PASSWD_REPORT)
@@ -113,3 +114,8 @@ if REPORT:
                 conn.run(
                     f"update {SHARE_TABLE}_{worker_id} set case_result=\"fail\",case_time={call.duration},case_info=\"{case_info}\",case_trace=\"{case_trace}\" where case_name=\"{item.name}\"",
                     priority=1)
+@pytest.fixture(scope="module")
+def proxy():
+    p = ByteCountingProxy(HOST, PORT)
+    yield p
+    p.close()

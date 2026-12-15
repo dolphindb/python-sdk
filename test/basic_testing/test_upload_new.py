@@ -201,10 +201,6 @@ class TestUploadNew(object):
     def test_upload_scalar(self, data):
         for k, v in data.items():
             self.__class__.conn.upload({k: v['value']})
-            if v['value'] is None:
-                with pytest.raises(RuntimeError, match="isn't initialized yet"):
-                    self.__class__.conn.run(k)
-                continue
             assertPlus(self.__class__.conn.run(f"typestr({k})=={v['expect_typestr']}"))
             if 'decimal' in k:
                 assertPlus(self.__class__.conn.run(f"string({k})==string({v['expect_value']})"))

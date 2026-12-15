@@ -1,5 +1,12 @@
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 from enum import Enum
+
+
+class SubscribeState(Enum):
+    Connected = 0
+    Disconnected = 1
+    Resubscribing = 2
+    ResubscribeFailed = 3
 
 
 class Level(Enum):
@@ -40,13 +47,16 @@ class sessionimpl:
 
     def run(self, script: str, *args: Any, clearMemory=None, pickleTableToList=None,
             priority=None, parallelism=None, disableDecimal=None, withTableSchema=None,
-            arrayVectorToColumns: Union[bool, Dict[str, int]] = False) -> Any: ...
+            arrayVectorToColumns: Union[bool, Dict[str, int]] = False,
+            compress: Optional[bool] = None) -> Any: ...
     def exec(self, script: str, *, clearMemory=None, pickleTableToList=None,
              priority=None, parallelism=None, disableDecimal=None, withTableSchema=None,
-             arrayVectorToColumns: Union[bool, Dict[str, int]] = False) -> Any: ...
+             arrayVectorToColumns: Union[bool, Dict[str, int]] = False,
+             compress: Optional[bool] = None) -> Any: ...
     def call(self, script: str, *args: Any, clearMemory=None, pickleTableToList=None,
              priority=None, parallelism=None, disableDecimal=None, withTableSchema=None,
-             arrayVectorToColumns: Union[bool, Dict[str, int]] = False) -> Any: ...
+             arrayVectorToColumns: Union[bool, Dict[str, int]] = False,
+             compress: Optional[bool] = None) -> Any: ...
 
 
 def dump(obj: Any, file, *, types=None) -> None: ...

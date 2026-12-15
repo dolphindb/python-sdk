@@ -25,6 +25,7 @@ const static std::unordered_map<TagType, std::string> tagTypeToStringMap = {
     {TagType::TT_ControllerNotReady, "<ControllerNotReady>"},
     {TagType::TT_ControllerNotAvail, "<ControllerNotAvail>"},
     {TagType::TT_DFSIsNotEnabled, "DFS is not enabled"},
+    {TagType::TT_ChunkResolutionException, "<ChunkResolutionException>"},
 };
 
 } // namespace
@@ -46,6 +47,8 @@ TagType parseEnumTagType(const string &msg) {
         return TagType::TT_ControllerNotReady;
     } else if (msg == "<ControllerNotAvail>") {
         return TagType::TT_ControllerNotAvail;
+    } else if (msg == "<ChunkResolutionException>") {
+        return TagType::TT_ChunkResolutionException;
     } else if (msg == "DFS is not enabled") {
         return TagType::TT_DFSIsNotEnabled;
     } else {

@@ -32,8 +32,10 @@ public:
     ~DBConnectionImpl();
     bool connect(const string& hostName, int port, const string& userId = "", const string& password = "",bool sslEnable = false, bool asynTask = false, bool compress= false, PARSER_TYPE parser = PARSER_TYPE::PARSER_DOLPHINDB, int netTimeout = -1, int timeout = -1);
     void login(const string& userId, const string& password, bool enableEncryption);
-    ConstantSP run(const string& script, int priority = 4, int parallelism = 64, int fetchSize = 0, bool clearMemory = false, long seqNum = 0);
-    ConstantSP run(const string& funcName, vector<ConstantSP>& args, int priority = 4, int parallelism = 64, int fetchSize = 0, bool clearMemory = false, long seqNum = 0);
+    ConstantSP run(const string& script, int priority = 4, int parallelism = 64, int fetchSize = 0, bool clearMemory = false, long seqNum = 0,
+                   REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
+    ConstantSP run(const string& funcName, vector<ConstantSP>& args, int priority = 4, int parallelism = 64, int fetchSize = 0, bool clearMemory = false, long seqNum = 0,
+                   REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
     ConstantSP upload(const string& name, const ConstantSP& obj);
     ConstantSP upload(vector<string>& names, vector<ConstantSP>& objs);
     void close();
@@ -64,17 +66,20 @@ public:
         const string& script, int priority = 4, int parallelism = 64,
         int fetchSize = 0, bool clearMemory = false,
         bool pickleTableToList = false, bool disableDecimal = false, bool withTableSchema = false,
-        long seqNum = 0, const converter::ArrayVectorToColumns &arrayVectorToColumns = {});
+        long seqNum = 0, const converter::ArrayVectorToColumns &arrayVectorToColumns = {},
+        REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
     py::object runPy(
         const string& funcName, vector<ConstantSP>& args, int priority = 4, int parallelism = 64,
         int fetchSize = 0, bool clearMemory = false,
         bool pickleTableToList = false, bool disableDecimal = false, bool withTableSchema = false,
-        long seqNum = 0, const converter::ArrayVectorToColumns &arrayVectorToColumns = {});
+        long seqNum = 0, const converter::ArrayVectorToColumns &arrayVectorToColumns = {},
+        REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
     py::object runPy(
         const string& funcName, vector<RequestArgument>& args, int priority = 4, int parallelism = 64,
         int fetchSize = 0, bool clearMemory = false, REQUEST_FORMAT requestFormat = REQUEST_FORMAT_AUTO,
         bool pickleTableToList = false, bool disableDecimal = false, bool withTableSchema = false,
-        long seqNum = 0, const converter::ArrayVectorToColumns &arrayVectorToColumns = {});
+        long seqNum = 0, const converter::ArrayVectorToColumns &arrayVectorToColumns = {},
+        REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
     py::object uploadPy(vector<string>& names, vector<RequestArgument>& objs,
                         REQUEST_FORMAT requestFormat = REQUEST_FORMAT_AUTO);
     void setTimeout(int netTimeout, int timeout) {
@@ -90,20 +95,24 @@ public:
     DataInputStreamSP getDataInputStream(){return inputStream_;}
     std::shared_ptr<Logger> getMsgLogger() { return logger_; }
 private:
-    long generateRequestFlag(bool clearSessionMemory = false, REQUEST_FORMAT requestFormat = REQUEST_FORMAT_AUTO,
+    bool resolveCompress(REQUEST_COMPRESSION mode) const;
+    long generateRequestFlag(bool compress, bool clearSessionMemory = false, REQUEST_FORMAT requestFormat = REQUEST_FORMAT_AUTO,
                              bool pickleTableToList = false, bool disableDecimal = false);
-    ConstantSP run(const string& script, const string& scriptType, vector<ConstantSP>& args, int priority = 4, int parallelism = 64,int fetchSize = 0, bool clearMemory = false, long seqNum = 0);
+    ConstantSP run(const string& script, const string& scriptType, vector<ConstantSP>& args, int priority = 4, int parallelism = 64,int fetchSize = 0, bool clearMemory = false, long seqNum = 0,
+                   REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
     py::object runPy(
         const string& script, const string& scriptType, vector<ConstantSP>& args,
         int priority = 4, int parallelism = 64, int fetchSize = 0, bool clearMemory = false,
         bool pickleTableToList = false, bool disableDecimal = false, bool withTableSchema = false,
-        long seqNum = 0, const converter::ArrayVectorToColumns &arrayVectorToColumns = {});
+        long seqNum = 0, const converter::ArrayVectorToColumns &arrayVectorToColumns = {},
+        REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
     py::object runPy(
         const string& script, const string& scriptType, vector<RequestArgument>& args,
         int priority = 4, int parallelism = 64, int fetchSize = 0, bool clearMemory = false,
         REQUEST_FORMAT requestFormat = REQUEST_FORMAT_AUTO,
         bool pickleTableToList = false, bool disableDecimal = false, bool withTableSchema = false,
-        long seqNum = 0, const converter::ArrayVectorToColumns &arrayVectorToColumns = {});
+        long seqNum = 0, const converter::ArrayVectorToColumns &arrayVectorToColumns = {},
+        REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
     bool connect();
     void login();
 

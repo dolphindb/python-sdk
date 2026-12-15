@@ -9,12 +9,14 @@ import time
 from datetime import timedelta
 import os
 import typing
+import dolphindb as ddb
 
 from dolphindb.config import ConnectionSetting as _ConnectionSetting
 from dolphindb.settings import SqlStd
 from pydantic import ValidationError
+from setup.proxy import measure_down_bytes
 
-
+BIG_COMPRESSIBLE_SCRIPT = 'table(take(1, 200000) as a, take("abcdefgh", 200000) as b)'
 class TestDBConnection(object):
 
     def test_DBConnection_create_from_params(self):
@@ -424,3 +426,41 @@ class TestDBConnectionSqlStd(object):
         result = conn.run("table(1..3 as a,array(INT[]).append!([[1,2,3],[4,5,6],[7,8,9]]) as b)", array_vector_to_columns=True)
         except_ = conn.run("table(1..3 as a,[1,4,7] as b1,[2,5,8] as b2,[3,6,9] as b3)")
         assert equalPlus(result,except_)
+
+class TestDBConnectionRunCompress:
+    def test_dbconnection_run_compress_tri_state(self, proxy):
+        conn = ddb.DBConnection()
+        conn.connect(HOST, PORT, USER, PASSWD)
+        try:
+            for value in (None, True, False):
+                kwargs = {} if value is None else {"compress": value}
+                assert conn.run("1+1", **kwargs) == 2
+        finally:
+            conn.close()
+
+        conn = ddb.DBConnection()
+        conn.connect("127.0.0.1", proxy.port, USER, PASSWD)
+        conn.run(BIG_COMPRESSIBLE_SCRIPT)
+        time.sleep(0.2)
+        try:
+            _r, inherit = measure_down_bytes(
+                proxy, lambda kw: conn.run(BIG_COMPRESSIBLE_SCRIPT, **kw))
+            _r, on = measure_down_bytes(
+                proxy, lambda kw: conn.run(BIG_COMPRESSIBLE_SCRIPT, **kw), compress=True)
+            _r, off = measure_down_bytes(
+                proxy, lambda kw: conn.run(BIG_COMPRESSIBLE_SCRIPT, **kw), compress=False)
+            assert on < off * 0.5, "compress=True(%d) 应远小于 False(%d)" % (on, off)
+            assert inherit == off, (
+                "DBConnection 默认 compress=False，继承值(%d)应与 False(%d) 一致" % (inherit, off)
+            )
+        finally:
+            conn.close()
+
+    def test_dbconnection_run_compress_rejects_non_bool(self):
+        conn = ddb.DBConnection()
+        conn.connect(HOST, PORT, USER, PASSWD)
+        try:
+            with pytest.raises(TypeError, match="compress must be None, True or False"):
+                conn.run("1+1", compress="yes")
+        finally:
+            conn.close()

@@ -1,7 +1,7 @@
 from ._core import DolphinDBRuntime
 from .connection import DBConnection
 from .typing import _DATA_FORM
-from .streaming import StreamingClient
+from .streaming import StreamingClient, SubscribeCallback
 
 from typing import List, Optional, Callable, Union
 
@@ -214,13 +214,20 @@ class EventClient(StreamingClient):
         fields, this parameter needs to be specified; otherwise,
         it is not required. The default value is None, indicating
         no common fields are specified.
+
+        callback : optional subscription state callback with signature
+        ``callback(state, info, error) -> Optional[bool]``. Defaults to None.
     """
     def __init__(
         self,
         eventSchema: List[_EventMeta],
         eventTimeFields: Optional[Union[List[str], str]] = None,
         commonFields: Optional[List[str]] = None,
+        callback: Optional[SubscribeCallback] = None,
     ) -> None:
+        super().__init__()
+        if callback is not None and not callable(callback):
+            raise TypeError("callback must be callable or None.")
         if not isinstance(eventSchema, list):
             raise TypeError("eventSchema must be a list of child class of Event.")
         for scheme in eventSchema:
@@ -246,7 +253,7 @@ class EventClient(StreamingClient):
         for elm in commonFields:
             if not isinstance(elm, str):
                 raise TypeError("commonFields must be a str or a list of str.")
-        self._cpp = ddbcpp.EventClient(eventSchema, eventTimeFields, commonFields)
+        self._set_cpp(ddbcpp.EventClient(eventSchema, eventTimeFields, commonFields, callback))
 
     def subscribe(
         self,
@@ -279,7 +286,8 @@ class EventClient(StreamingClient):
             userName = ""
         if password is None:
             password = ""
-        self._cpp.subscribe(
+        self._call_cpp(
+            "subscribe",
             host,
             port,
             handler,

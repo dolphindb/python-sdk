@@ -12,6 +12,7 @@ from importlib.util import find_spec
 from threading import Thread
 
 import dolphindb as ddb
+import dolphindb.settings as keys
 import numpy as np
 import pandas as pd
 import pytest
@@ -307,6 +308,36 @@ class TestOther:
         x = conn.run("x")
         expect = np.array([np.nan, 1., 2.], dtype='float64')
         assert equalPlus(x, expect)
+
+    @pytest.mark.parametrize(
+        'protocol',
+        [
+            pytest.param(keys.PROTOCOL_DDB, id='DDB'),
+            pytest.param(
+                keys.PROTOCOL_PICKLE, id='PICKLE',
+                marks=pytest.mark.skipif(sys.version_info >= (3, 13), reason='Pickle protocol requires Python < 3.13'),
+            ),
+            pytest.param(
+                keys.PROTOCOL_ARROW, id='ARROW',
+                marks=pytest.mark.skipif(find_spec('pyarrow') is None, reason='Arrow protocol requires pyarrow'),
+            ),
+        ],
+    )
+    def test_other_upload_and_download_none(self, protocol):
+        conn = ddb.Session(HOST, PORT, USER, PASSWD, protocol=protocol)
+        try:
+            conn.upload({'scn': None})
+            assert conn.run('scn') is None
+        finally:
+            conn.close()
+
+    def test_other_run_none_uses_default_argument(self):
+        conn = ddb.Session(HOST, PORT, USER, PASSWD, protocol=keys.PROTOCOL_DDB)
+        try:
+            conn.run('def apy2085Default(value=42) { return value }')
+            assert conn.run('apy2085Default', None) == 42
+        finally:
+            conn.close()
 
     def test_other_get_types_from_schema(self):
         conn = ddb.Session(HOST, PORT, USER, PASSWD)

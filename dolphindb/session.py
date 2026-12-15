@@ -1,5 +1,6 @@
 import re
 from datetime import date, datetime, timedelta
+from typing import overload
 
 import numpy as np
 from ._hints import (
@@ -24,7 +25,7 @@ from .connection import DBConnection
 from .streaming import (
     ThreadedStreamingClientConfig, ThreadedClient,
     ThreadPooledStreamingClientConfig, ThreadPooledClient,
-    StreamDeserializer, DEFAULT_ACTION_NAME,
+    StreamDeserializer, SubscribeCallback, SubscribeInfo, SubscribeStatus, DEFAULT_ACTION_NAME,
 )
 from .global_config import enable_job_cancellation, tcp
 
@@ -131,6 +132,8 @@ class Session(DBConnection):
             highAvailabilitySites : a list of high-availability nodes. Defaults to None.
             keepAliveTime : legacy TCP detection interval in seconds. If set explicitly, it is converted internally to `netTimeout = keepAliveTime * keepalive_count`. Defaults to None, meaning the global `netTimeout` is used.
             reconnect : whether to enable reconnection. True means enabled, otherwise False. Defaults to False.
+                When enabled, requests interrupted by a server restart or failover are replayed in full on a recovered connection;
+                the caller is responsible for the idempotency of writes and external side effects.
 
         Kwargs:
             tryReconnectNums ：the number of reconnection attempts when reconnection is enabled. If high availability mode is on, it will retry tryReconnectNums times for each node. None means unlimited reconnection attempts. Defaults to None.
@@ -215,6 +218,7 @@ class Session(DBConnection):
         fetchSize: Optional[int] = None,
         disableDecimal: Optional[bool] = None,
         arrayVectorToColumns: Union[bool, Dict[str, int]] = False,
+        compress: Optional[bool] = None,
     ):
         """Execute script.
 
@@ -242,6 +246,7 @@ class Session(DBConnection):
             parallelism : parallelism determines the maximum number of threads to execute a job's tasks simultaneously on a data node; the system optimizes resource utilization by allocating all available threads to a job if there's only one job running and multiple local executors are available. Defaults to 64.
             fetchSize : the size of a block.
             disableDecimal: whether to convert decimal to double in the result table. True: convert to double, False: return as is. Defaults to False.
+            compress : per-call transport compression override. None (default) uses the connection's compress setting; True or False enables or disables compression for this call only without changing the connection. It affects the response compression request (the server may still return uncompressed data for small or incompressible results; compressed responses only apply to the DDB protocol) and the compression of table arguments sent with this call. Table arguments are compressed only when they already carry per-column compression method metadata; ordinary pandas DataFrames are not compressed on upload. True raises ValueError on an Arrow-protocol connection.
 
         Note:
             fetchSize cannot be less than 8192 Bytes.
@@ -264,6 +269,7 @@ class Session(DBConnection):
                 parallelism=parallelism,
                 disable_decimal=disableDecimal,
                 array_vector_to_columns=arrayVectorToColumns,
+                compress=compress,
             )
         else:
             return self.exec(
@@ -275,6 +281,7 @@ class Session(DBConnection):
                 fetch_size=fetchSize,
                 disable_decimal=disableDecimal,
                 array_vector_to_columns=arrayVectorToColumns,
+                compress=compress,
             )
 
     def _run_with_table_schema(
@@ -340,12 +347,17 @@ class Session(DBConnection):
         """
         return self.session_id
 
-    def enableStreaming(self, port: int = 0, threadCount: int = 1) -> None:
+    def enableStreaming(self, port: int = 0, threadCount: int = 1, callback: Optional[SubscribeCallback] = None) -> None:
         """Enable streaming.
 
         Args:
             port : the subscription port for incoming data. The server will connect to the port automatically.
             threadCount : the number of threads. Defaults to 1.
+            callback : optional subscription state callback with signature
+                ``callback(state, info, error) -> Optional[bool]``. It is invoked on
+                Connected/Disconnected/Resubscribing/ResubscribeFailed events; returning
+                exactly False on the latter three aborts further resubscription of that
+                subscription. Defaults to None (no state notifications).
 
         Note:
             If the server you're connecting to supports transferring subscribed data using the connection initiated by the subsriber,
@@ -356,11 +368,11 @@ class Session(DBConnection):
             raise RuntimeError("streaming is already enabled")
         if threadCount <= 1:
             self.client = ThreadedClient(
-                config=ThreadedStreamingClientConfig(port=port),
+                config=ThreadedStreamingClientConfig(port=port, callback=callback),
             )
         else:
             self.client = ThreadPooledClient(
-                config=ThreadPooledStreamingClientConfig(port=port, thread_count=threadCount),
+                config=ThreadPooledStreamingClientConfig(port=port, thread_count=threadCount, callback=callback),
             )
 
     def _check_streaming_enabled(self):
@@ -449,6 +461,60 @@ class Session(DBConnection):
         """
         self._check_streaming_enabled()
         return self.client.topic_strs
+
+    @overload
+    def getSubscriptionStatus(
+        self, host: str, port: int, tableName: str, actionName: Optional[str] = None
+    ) -> SubscribeStatus: ...
+
+    @overload
+    def getSubscriptionStatus(
+        self, subscribeInfo: SubscribeInfo, /
+    ) -> SubscribeStatus: ...
+
+    def getSubscriptionStatus(
+        self,
+        host: Union[str, SubscribeInfo] = None,
+        port: Optional[int] = None,
+        tableName: Optional[str] = None,
+        actionName: Optional[str] = None,
+    ) -> SubscribeStatus:
+        """Get the local lifecycle status of one subscription without any server RPC.
+
+        Supports either four-argument lookup ``(host, port, tableName, actionName=None)``
+        or a single positional ``SubscribeInfo`` object ``getSubscriptionStatus(info)``.
+
+        Args:
+            host : server address (str) or a ``SubscribeInfo`` object passed positionally.
+            port : port number. Required when ``host`` is a string.
+            tableName : name of the published table. Required when ``host`` is a string.
+            actionName : name of the subscription task. Defaults to None (uses ``DEFAULT_ACTION_NAME``).
+
+        Returns:
+            a SubscribeStatus with state, last_error and reconnect_attempts.
+        """
+        self._check_streaming_enabled()
+        if isinstance(host, SubscribeInfo):
+            if any(arg is not None for arg in (port, tableName, actionName)):
+                raise TypeError(
+                    "Invalid arguments for getSubscriptionStatus: "
+                    "SubscribeInfo cannot be combined with port, tableName, or actionName."
+                )
+            return self.client.get_subscription_status(host)
+
+        if host is None or port is None or tableName is None:
+            raise TypeError(
+                "Invalid arguments for getSubscriptionStatus: "
+                "expected (host, port, tableName, [actionName]) or (subscribeInfo)."
+            )
+        if actionName is None:
+            actionName = DEFAULT_ACTION_NAME
+        return self.client.get_subscription_status(host, port, tableName, actionName)
+
+    def getSubscriptionStatuses(self) -> Dict[str, SubscribeStatus]:
+        """Get local lifecycle statuses of all subscriptions as a dict keyed by topic string."""
+        self._check_streaming_enabled()
+        return self.client.subscription_statuses
 
     def getInitScript(self) -> str:
         """Get the init script of the Session.
