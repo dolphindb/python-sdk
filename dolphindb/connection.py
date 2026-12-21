@@ -1,4 +1,4 @@
-from threading import RLock
+from threading import Lock, RLock
 from datetime import timedelta
 from typing import overload
 
@@ -6,6 +6,7 @@ from ._hints import (
     Dict, List, Literal, Optional, Union, Any
 )
 from ._core import DolphinDBRuntime
+from .auth import BaseAuth, _validate_auth
 from .config import ConnectionConfig, ConnectionSetting, organize_config
 from .global_config import _get_default_net_timeout
 
@@ -45,6 +46,9 @@ class DBConnection:
         """
         config = organize_config(ConnectionSetting, config, kwargs)
 
+        self._enable_async = config.enable_async
+        self._state_lock = Lock()
+        self._state_gen = 0
         self._is_closed = True
         self.cpp = ddbcpp.sessionimpl(
             config.enable_ssl,
@@ -92,7 +96,8 @@ class DBConnection:
 
     @property
     def is_closed(self) -> bool:
-        return self._is_closed
+        with self._state_lock:
+            return self._is_closed
 
     @property
     def is_busy(self) -> bool:
@@ -154,6 +159,7 @@ class DBConnection:
         read_timeout: Optional[int] = -1,
         write_timeout: Optional[int] = -1,
         use_public_name: bool = False,
+        auth: Optional[BaseAuth] = None,
     ) -> bool: ...
 
     @overload
@@ -161,6 +167,7 @@ class DBConnection:
         self,
         *,
         config: ConnectionConfig = None,
+        auth: Optional[BaseAuth] = None,
         **kwargs,
     ) -> bool: ...
 
@@ -173,12 +180,14 @@ class DBConnection:
         password: str = None,
         *,
         config: ConnectionConfig = None,
+        auth: Optional[BaseAuth] = None,
         **kwargs,
     ) -> bool:
         """Connect to a DolphinDB server.
 
         Args:
             config (Union[ConnectionConfig, dict, None]): Configuration for the connection.
+            auth (Optional[Union[TicketAuth, OAuthTokenAuth]]): Unified authentication object.
 
         Returns:
             bool: True if the connection is successful, False otherwise.
@@ -191,12 +200,35 @@ class DBConnection:
             kwargs['userid'] = userid
         if password is not None:
             kwargs['password'] = password
+        if auth is not None:
+            kwargs['auth'] = auth
         config = organize_config(ConnectionConfig, config, kwargs)
+        if config.auth is not None:
+            _validate_auth(config.auth)
+            if config.userid or config.password:
+                raise ValueError("Cannot specify both 'auth' and 'userid'/'password'.")
+            if self._enable_async:
+                raise ValueError("auth cannot be used with enable_async=True.")
         if config.net_timeout is None and config.keep_alive_time <= 0:
             config.net_timeout = _get_default_net_timeout()
-        res = self.cpp.connect(config.model_dump())
-        if res:
+        cpp_auth = config.auth._cpp_state if config.auth is not None else None
+        with self._state_lock:
+            self._state_gen += 1
+            my_gen = self._state_gen
             self._is_closed = False
+            cpp_gen = self.cpp.capture_connect_generation()
+        try:
+            res = self.cpp.connect(config.model_dump(), cpp_auth, cpp_gen)
+        except Exception:
+            with self._state_lock:
+                if self._state_gen == my_gen:
+                    self._is_closed = True
+            raise
+        with self._state_lock:
+            if self._state_gen == my_gen:
+                self._is_closed = self.cpp.is_closed
+            else:
+                res = False
         return res
 
     @_safe_check
@@ -214,10 +246,12 @@ class DBConnection:
         self.cpp.login(userid, password, enable_encryption)
 
     def close(self) -> None:
-        if self._is_closed:
-            return
+        with self._state_lock:
+            if self._is_closed:
+                return
+            self._state_gen += 1
+            self._is_closed = True
         self.cpp.close()
-        self._is_closed = True
 
     @_safe_check
     def upload(self, objs: Dict[str, Any]) -> str:
@@ -303,17 +337,16 @@ class DBConnection:
                 raise RuntimeError("parallelism must be an integer greater than 0")
 
         if fetch_size is not None:
-            self._in_block_reading = True
-            return BlockReader(
-                self.cpp.runBlock(
-                    script,
-                    clearMemory=clear_memory,
-                    fetchSize=fetch_size,
-                    priority=priority,
-                    parallelism=parallelism,
-                    compress=compress,
-                ), self
+            cpp_reader = self.cpp.runBlock(
+                script,
+                clearMemory=clear_memory,
+                fetchSize=fetch_size,
+                priority=priority,
+                parallelism=parallelism,
+                compress=compress,
             )
+            self._in_block_reading = True
+            return BlockReader(cpp_reader, self)
         return self.cpp.exec(
             script,
             clearMemory=clear_memory,

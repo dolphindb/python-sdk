@@ -1,4 +1,10 @@
 from . import cep, io, logger, global_config
+from .auth import (
+    AuthenticationError,
+    OAuthToken,
+    OAuthTokenAuth,
+    TicketAuth,
+)
 from .appender import (
     PartitionedTableAppender,
     AutoFitTableAppender,
@@ -79,13 +85,17 @@ from .writer import (
     MultithreadedTableWriterThreadStatus,
 )
 
-__version__ = "3.0.6.3"
+__version__ = "3.0.6.4"
 
 name = "dolphindb"
 
 __all__ = [
     "Session", "session",
     "DBConnection",
+    "AuthenticationError",
+    "TicketAuth",
+    "OAuthToken",
+    "OAuthTokenAuth",
     "set_dtypes_for_arrow",
     "ConnectionSetting",
     "ConnectionConfig",

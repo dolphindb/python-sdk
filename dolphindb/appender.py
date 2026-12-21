@@ -56,10 +56,12 @@ class AutoFitTableAppender:
         if not isinstance(conn, DBConnection):
             raise ValueError("conn must be a DBConnection.")
         if action == "fitColumnType":
-            self.tableappender = ddbcpp.autoFitTableAppender(
-                db_path, table_name, conn.cpp
-            )
-            self.sess = conn
+            with conn._mutex:
+                conn._check_in_block()
+                self.tableappender = ddbcpp.autoFitTableAppender(
+                    db_path, table_name, conn.cpp
+                )
+                self.sess = conn
         else:
             raise ValueError(f"Unsupported action type: {action}; only 'fitColumnType' is supported.")
 
@@ -75,9 +77,11 @@ class AutoFitTableAppender:
         Returns:
             number of rows written.
         """
-        if self.sess.is_closed:
-            raise RuntimeError("DBConnection has been closed.")
-        return self.tableappender.append(table)
+        with self.sess._mutex:
+            self.sess._check_in_block()
+            if self.sess.is_closed:
+                raise RuntimeError("DBConnection has been closed.")
+            return self.tableappender.append(table)
 
 
 TableAppender = AutoFitTableAppender
@@ -145,15 +149,17 @@ class AutoFitTableUpserter(object):
             key_cols = []
         if sort_cols is None:
             sort_cols = []
-        self.tableupserter = ddbcpp.autoFitTableUpsert(
-            db_path,
-            table_name,
-            conn.cpp,
-            ignore_null,
-            key_cols,
-            sort_cols,
-        )
-        self.sess = conn
+        with conn._mutex:
+            conn._check_in_block()
+            self.tableupserter = ddbcpp.autoFitTableUpsert(
+                db_path,
+                table_name,
+                conn.cpp,
+                ignore_null,
+                key_cols,
+                sort_cols,
+            )
+            self.sess = conn
 
     def __del__(self):
         self.tableupserter = None
@@ -164,9 +170,11 @@ class AutoFitTableUpserter(object):
         Args:
             table : data to be written. Supports pandas DataFrame and, with Arrow-enabled environments, pyarrow.Table.
         """
-        if self.sess.is_closed:
-            raise RuntimeError("DBConnection has been closed.")
-        return self.tableupserter.upsert(table)
+        with self.sess._mutex:
+            self.sess._check_in_block()
+            if self.sess.is_closed:
+                raise RuntimeError("DBConnection has been closed.")
+            return self.tableupserter.upsert(table)
 
 
 TableUpserter = AutoFitTableUpserter
@@ -224,6 +232,8 @@ class PartitionedTableAppender(object):
             partition_col = ""
         if not isinstance(pool, DBConnectionPool):
             raise Exception("pool must be a dolphindb DBConnectionPool!")
+        if pool.is_shutdown() or pool.pool is None:
+            raise RuntimeError("DBConnectionPool has been shut down.")
         self.appender = ddbcpp.partitionedTableAppender(
             db_path, table_name, partition_col, pool.pool
         )

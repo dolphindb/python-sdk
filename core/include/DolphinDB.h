@@ -18,8 +18,11 @@
 #include <memory>
 #include <chrono>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <functional>
+#include <mutex>
+#include <optional>
 
 #include "Exports.h"
 #include "Types.h"
@@ -62,6 +65,7 @@ class DBConnectionPoolImpl;
 class PartitionedTableAppender;
 class DBConnection;
 class DBConnectionPool;
+struct AuthState;
 
 typedef SmartPointer<BlockReader> BlockReaderSP;
 typedef SmartPointer<Domain> DomainSP;
@@ -93,7 +97,10 @@ public:
                  bool reconnect = false, int tryReconnectNums = -1,
                  std::chrono::milliseconds netTimeout = std::chrono::milliseconds{-1},
                  std::chrono::milliseconds timeout = std::chrono::milliseconds{-1},
-                 bool usePublicName = false);
+                 bool usePublicName = false,
+                 std::shared_ptr<AuthState> authState = nullptr,
+                 std::optional<uint64_t> connectGen = std::nullopt);
+	uint64_t captureConnectGeneration() const;
 
 	/**
 	 * Log onto the DolphinDB server using the given userId and password. If the parameter enableEncryption
@@ -134,6 +141,9 @@ public:
 	 * Close the current session and release all resources.
 	 */
 	void close();
+	void cancelReconnect();
+	void cancelInFlight();
+	bool hasCustomAuth() const;
 
 	/**
 	 * It is required to call initialize function below before one uses the DolphinDB API.
@@ -190,6 +200,8 @@ private:
 		ET_NODENOTAVAIL = 3,
 	};
     void switchDataNode(const string &host = "", int port = -1, bool reconnect = false);
+    void closeCurrentConnection();
+    bool prepareConnectAttempt(uint64_t &gen);
 	bool connectNode(string hostName, int port);
     bool connected();
     long nextSeqNo();
@@ -244,10 +256,14 @@ private:
 	PROTOCOL protocol_;
 	bool reconnect_;
 	std::atomic<bool> closed_;
+	std::mutex connectMutex_;
+	std::atomic<bool> authenticating_{false};
+	std::atomic<bool> connectingInProgress_{false};
 	bool msg_;
 	int tryReconnectNums_;
 	long runSeqNo_;
 	std::unordered_map<Node, std::string, NodeHash, NodeEqual> nodeMap_;
+	std::shared_ptr<AuthState> authState_;
 };
 
 class EXPORT_DECL BlockReader : public Constant{
@@ -274,7 +290,9 @@ public:
     DBConnectionPool(const string& hostName, int port, int threadNum = 10, const string& userId = "", const string& password = "",
 		bool loadBalance = false, bool highAvailability = false, bool compress = false, bool reConnect = false, PARSER_TYPE parser = PARSER_TYPE::PARSER_DOLPHINDB,
 		PROTOCOL protocol = PROTOCOL_DDB, bool showOutput = true, int sqlStd = 0, int tryReconnectNums = -1, bool usePublicName = false,
-        std::chrono::milliseconds netTimeout = std::chrono::milliseconds{3000});
+        std::chrono::milliseconds netTimeout = std::chrono::milliseconds{3000},
+        std::shared_ptr<AuthState> authState = nullptr,
+        bool enableSSL = false);
 	virtual ~DBConnectionPool();
 
 	void run(const string& script, int identity, int priority=4, int parallelism=64, int fetchSize=0, bool clearMemory = false);
@@ -285,9 +303,13 @@ public:
 
     ConstantSP getData(int identity);
 
-    void shutDown();
+    void shutDown(bool abortInFlight = false);
 
     bool isShutDown();
+
+    bool isCurrentWorkerThread() const;
+
+    bool isInMatchingAuthCallback() const;
 
 	int getConnectionCount();
 

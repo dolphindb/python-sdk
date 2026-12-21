@@ -87,6 +87,14 @@ protected:
     const std::string errMsg_;
 };
 
+class EXPORT_DECL AuthenticationException : public RuntimeException {
+public:
+    AuthenticationException(const string &errMsg) : RuntimeException(errMsg) {
+    }
+    ~AuthenticationException() throw() override {
+    }
+};
+
 class EXPORT_DECL OperatorRuntimeException : public exception {
 public:
     OperatorRuntimeException(const string &optr, const string &errMsg) : operator_(optr), errMsg_(errMsg) {

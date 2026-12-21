@@ -1,4 +1,6 @@
 #include "DolphinDBImp.h"
+#include "PyGilGuard.h"
+#include <utility>
 #include "DolphinDB.h"
 #include "Exceptions.h"
 #include "Logger.h"
@@ -19,6 +21,18 @@ std::string formatSeqNoSuffix(const std::string& clientId, long seqNum) {
 }
 
 namespace {
+
+template <typename F>
+class ScopeGuard {
+public:
+    explicit ScopeGuard(F&& fn) : fn_(std::move(fn)) {}
+    ~ScopeGuard() { fn_(); }
+    ScopeGuard(const ScopeGuard&) = delete;
+    ScopeGuard& operator=(const ScopeGuard&) = delete;
+
+private:
+    F fn_;
+};
 
 constexpr long long ARROW_UPLOAD_SINGLE_BATCH_THRESHOLD_BYTES = 64LL * 1024 * 1024;
 constexpr long long ARROW_UPLOAD_TARGET_BATCH_BYTES = 32LL * 1024 * 1024;
@@ -134,6 +148,9 @@ void streamArrowTableArgument(const RequestArgument& arg,
     writeSocketBytes(outStream, reinterpret_cast<const char*>(&flag), sizeof(flag),
                      "Couldn't send Arrow object flag to the remote host");
 
+    if (!isPythonAlive()) {
+        throw RuntimeException("Python interpreter is shutting down.");
+    }
     py::gil_scoped_acquire acquire;
     py::object bufferSink = converter::PyObjs::cache_->pyarrow_.attr("BufferOutputStream")();
     py::object table = attachArrowUploadMetadata(arg.pythonObject.get());
@@ -177,23 +194,62 @@ DBConnectionImpl::DBConnectionImpl(bool sslEnable, bool asynTask, bool compress,
 
 DBConnectionImpl::~DBConnectionImpl() {
     close();
-    conn_.clear();
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        conn_.clear();
+        inputStream_.clear();
+        connectingConn_.clear();
+        auxConn_.clear();
+    }
     logger_->clear();
 }
 
 void DBConnectionImpl::close() {
-    if (!isConnected_)
-        return;
-    isConnected_ = false;
-    if (!conn_.isNull()) {
-        conn_->close();
+    cancelInFlightImpl(true, true);
+}
+
+void DBConnectionImpl::cancelConnecting() {
+    cancelInFlightImpl(false, false);
+}
+
+void DBConnectionImpl::cancelInFlight() {
+    cancelInFlightImpl(false, true);
+}
+
+void DBConnectionImpl::cancelInFlightImpl(bool clearState, bool abortActive) {
+    SocketSP connecting;
+    SocketSP active;
+    SmartPointer<DBConnection> aux;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        ++closeGen_;
+        if (abortActive) {
+            isConnected_ = false;
+            if (!conn_.isNull())
+                active = conn_;
+        }
+        if (!connectingConn_.isNull())
+            connecting = connectingConn_;
+        if (!auxConn_.isNull())
+            aux = auxConn_;
+        auxConn_.clear();
+        if (clearState) {
+            conn_.clear();
+            inputStream_.clear();
+            sessionId_.clear();
+        }
     }
-    sessionId_ = "";
+    if (!connecting.isNull())
+        connecting->abort();
+    if (!active.isNull())
+        active->abort();
+    if (!aux.isNull())
+        aux->close();
 }
 
 bool DBConnectionImpl::connect(const string& hostName, int port, const string& userId,
         const string& password, bool sslEnable,bool asynTask, bool compress,
-        PARSER_TYPE parser, int netTimeout, int timeout) {
+        PARSER_TYPE parser, int netTimeout, int timeout, std::optional<uint64_t> connectGen) {
     hostName_ = hostName;
     port_ = port;
     userId_ = userId;
@@ -205,15 +261,50 @@ bool DBConnectionImpl::connect(const string& hostName, int port, const string& u
     parser_ = parser;
     netTimeout_ = netTimeout;
     timeout_ = timeout;
-    return connect();
+    return connect(connectGen);
 }
 
-bool DBConnectionImpl::connect() {
+bool DBConnectionImpl::connect(std::optional<uint64_t> connectGen) {
     DLOG("Imp.connect start");
-    close();
+
+    SocketSP oldConn;
+    DataInputStreamSP oldInput;
+    uint64_t myGen;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (!conn_.isNull())
+            oldConn = conn_;
+        if (!inputStream_.isNull())
+            oldInput = inputStream_;
+        conn_.clear();
+        inputStream_.clear();
+        isConnected_ = false;
+        sessionId_.clear();
+        myGen = connectGen ? *connectGen : closeGen_;
+    }
+    if (!oldConn.isNull())
+        oldConn->abort();
+    oldInput.clear();
+    oldConn.clear();
 
     SocketSP conn = new Socket(hostName_, port_, true, -1, sslEnable_);
     conn->setTimeout(netTimeout_, timeout_);
+    bool committed = false;
+    Socket* rawConn = conn.get();
+    ScopeGuard connectingGuard([this, rawConn, &committed]() {
+        if (!committed && rawConn != nullptr)
+            rawConn->abort();
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (!connectingConn_.isNull() && connectingConn_.get() == rawConn)
+            connectingConn_.clear();
+    });
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (closeGen_ != myGen)
+            return false;
+        if (!conn.isNull())
+            connectingConn_ = conn;
+    }
     IO_ERR ret = conn->connect();
     if (ret != OK) {
         return false;
@@ -272,11 +363,22 @@ bool DBConnectionImpl::connect() {
             throw IOException("Failed to authenticate the user", ret);
     }
 
-    conn_ = conn;
-    inputStream_ = new DataInputStream(conn_);
-    sessionId_ = sessionId;
-    isConnected_ = true;
-    littleEndian_ = remoteLittleEndian;
+    DataInputStreamSP newInput = new DataInputStream(conn);
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (closeGen_ == myGen) {
+            if (!conn.isNull())
+                conn_ = conn;
+            if (!newInput.isNull())
+                inputStream_ = newInput;
+            sessionId_ = sessionId;
+            littleEndian_ = remoteLittleEndian;
+            isConnected_ = true;
+            committed = true;
+        }
+    }
+    if (!committed)
+        return false;
 
     if (!userId_.empty() && encrypted_) {
         try {
@@ -291,16 +393,54 @@ bool DBConnectionImpl::connect() {
 
     try {
         if(asynTask_) {
+            // Phase 1 rejects auth combined with enableASYNC=True at validation time,
+            // so this sub-connection only runs in password or anonymous mode.
             SmartPointer<DBConnection> newConn = new DBConnection(false, false);
-            newConn->connect(hostName_, port_, userId_, pwd_);
+            DBConnection* rawAux = newConn.get();
+            ScopeGuard auxGuard([this, rawAux]() {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                if (!auxConn_.isNull() && auxConn_.get() == rawAux)
+                    auxConn_.clear();
+            });
+            uint64_t auxGen = newConn->captureConnectGeneration();
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                if (closeGen_ != myGen)
+                    return false;
+                if (!newConn.isNull())
+                    auxConn_ = newConn;
+            }
+            newConn->connect(hostName_, port_, userId_, pwd_, "", false, {}, -1, false, -1,
+                             std::chrono::milliseconds{netTimeout_}, std::chrono::milliseconds{timeout_},
+                             false, nullptr, auxGen);
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                if (closeGen_ != myGen)
+                    return false;
+            }
             vector<ConstantSP> args;
-            requiredVersion =newConn->run("getRequiredAPIVersion", args);
+            ConstantSP version = newConn->run("getRequiredAPIVersion", args);
+            if (!version.isNull())
+                requiredVersion = version;
         }else{
             vector<ConstantSP> args;
-            requiredVersion = run("getRequiredAPIVersion", args);
+            ConstantSP version = run("getRequiredAPIVersion", args);
+            if (!version.isNull())
+                requiredVersion = version;
         }
     }
     catch(...){
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (closeGen_ != myGen)
+            return false;
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (closeGen_ != myGen)
+            return false;
+    }
+    if (requiredVersion.isNull()) {
         return true;
     }
     if(!requiredVersion->isTuple()){
@@ -400,8 +540,13 @@ py::object DBConnectionImpl::uploadPy(vector<string>& names, vector<RequestArgum
                                       REQUEST_FORMAT requestFormat) {
     if (names.size() != objs.size())
         throw RuntimeException("the size of variable names doesn't match the size of objects.");
-    if (names.empty())
+    if (names.empty()) {
+        if (!isPythonAlive()) {
+            return py::object();
+        }
+        py::gil_scoped_acquire pgil;
         return py::none();
+    }
 
     string varNames;
     for (unsigned int i = 0; i < names.size(); ++i) {
@@ -514,8 +659,23 @@ ConstantSP DBConnectionImpl::run(const string& script, const string& scriptType,
             REQUEST_COMPRESSION compression) {
     DLOG("run1",script,"start");
     bool requestCompress = resolveCompress(compression);
-    if (!isConnected_)
-        throw IOException("Couldn't send script/function to the remote host because the connection has been closed");
+    SocketSP conn;
+    DataInputStreamSP inputStream;
+    string sessionId;
+    bool littleEndian;
+    uint64_t myGen;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (!isConnected_ || conn_.isNull() || inputStream_.isNull())
+            throw IOException("Couldn't send script/function to the remote host because the connection has been closed");
+        if (!conn_.isNull())
+            conn = conn_;
+        if (!inputStream_.isNull())
+            inputStream = inputStream_;
+        sessionId = sessionId_;
+        littleEndian = littleEndian_;
+        myGen = closeGen_;
+    }
 
     if(fetchSize > 0 && fetchSize < 8192)
         throw IOException("fetchSize must be greater than 8192");
@@ -530,7 +690,7 @@ ConstantSP DBConnectionImpl::run(const string& script, const string& scriptType,
         body.append("\n");
         body.append(Util::isLittleEndian() ? "1" : "0");
     }
-    string out("API2 " + sessionId_ + " ");
+    string out("API2 " + sessionId + " ");
     out.append(Util::convert((int)body.size()));
     out.append(" / " + std::to_string(generateRequestFlag(requestCompress, clearMemory, REQUEST_FORMAT_DDB)) + "_1_" + std::to_string(priority) + "_" + std::to_string(parallelism));
     out.append("__" + std::to_string(fetchSize));
@@ -548,7 +708,7 @@ ConstantSP DBConnectionImpl::run(const string& script, const string& scriptType,
                 throw IOException("The function argument or uploaded object is not marshallable.");
             }
         }
-        DataOutputStreamSP outStream = new DataOutputStream(conn_);
+        DataOutputStreamSP outStream = new DataOutputStream(conn);
         ConstantMarshallFactory marshallFactory(outStream);
         bool enableCompress = false;
         for (size_t i = 0; i < argCount; ++i) {
@@ -571,7 +731,7 @@ ConstantSP DBConnectionImpl::run(const string& script, const string& scriptType,
         }
     } else {
         size_t actualLength;
-        IO_ERR ret = conn_->write(out.c_str(), out.size(), actualLength);
+        IO_ERR ret = conn->write(out.c_str(), out.size(), actualLength);
         if (ret != OK) {
             close();
             throw IOException("Couldn't send script/function to the remote host because the connection has been closed, IO error type " + std::to_string(ret));
@@ -582,20 +742,20 @@ ConstantSP DBConnectionImpl::run(const string& script, const string& scriptType,
         return new Void();
     DLOG("run1",script,"read");
 
-    if (littleEndian_ != (char)Util::isLittleEndian())
-        inputStream_->enableReverseIntegerByteOrder();
+    if (littleEndian != (char)Util::isLittleEndian())
+        inputStream->enableReverseIntegerByteOrder();
 
     string line;
-    if ((ret = inputStream_->readLine(line)) != OK) {
+    if ((ret = inputStream->readLine(line)) != OK) {
         close();
         throw IOException("Failed to read response header from the socket with IO error type " + std::to_string(ret), ret);
     }
     while (line == "MSG") {
-        if ((ret = inputStream_->readString(line)) != OK) {
+        if ((ret = inputStream->readString(line)) != OK) {
             close();
             throw IOException("Failed to read response msg from the socket with IO error type " + std::to_string(ret), ret);
         }
-        if ((ret = inputStream_->readLine(line)) != OK) {
+        if ((ret = inputStream->readLine(line)) != OK) {
             close();
             throw IOException("Failed to read response header from the socket with IO error type " + std::to_string(ret), ret);
         }
@@ -606,10 +766,14 @@ ConstantSP DBConnectionImpl::run(const string& script, const string& scriptType,
         close();
         throw IOException("Received invalid header");
     }
-    sessionId_ = headers[0];
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (isConnected_ && closeGen_ == myGen)
+            sessionId_ = headers[0];
+    }
     int numObject = atoi(headers[1].c_str());
 
-    if ((ret = inputStream_->readLine(line)) != OK) {
+    if ((ret = inputStream->readLine(line)) != OK) {
         close();
         throw IOException("Failed to read response message from the socket with IO error type " + std::to_string(ret), ret);
     }
@@ -623,7 +787,7 @@ ConstantSP DBConnectionImpl::run(const string& script, const string& scriptType,
     }
 
     short flag;
-    if ((ret = inputStream_->readShort(flag)) != OK) {
+    if ((ret = inputStream->readShort(flag)) != OK) {
         close();
         throw IOException("Failed to read object flag from the socket with IO error type " + std::to_string(ret));
     }
@@ -635,14 +799,14 @@ ConstantSP DBConnectionImpl::run(const string& script, const string& scriptType,
             close();
             throw IOException("Fetch size can only be set when executing scripts that return a table.");
         }
-        return new BlockReader(inputStream_);
+        return new BlockReader(inputStream);
     }
-    ConstantUnmarshallFactory factory(inputStream_);
+    ConstantUnmarshallFactory factory(inputStream);
     ConstantUnmarshall* unmarshall = factory.getConstantUnmarshall(form);
     if(unmarshall == NULL){
         LOG_ERR("Unknow incoming object form",form,"of type",type);
-        inputStream_->reset(0);
-        conn_->skipAll();
+        inputStream->reset(0);
+        conn->skipAll();
         return Constant::void_;
     }
     if (!unmarshall->start(flag, true, ret)) {
@@ -697,9 +861,21 @@ py::object DBConnectionImpl::runPy(
     //RecordTime record("Db.runPy"+script);
     DLOG("runPy",script,"start argsize",args.size());
     //force Python release GIL
-    if (!isConnected_)
-        throw IOException("Couldn't send script/function to the remote host because the connection has been closed");
-    py::gil_scoped_release gil;
+    SocketSP conn;
+    string sessionId;
+    bool littleEndian;
+    uint64_t myGen;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (!isConnected_ || conn_.isNull())
+            throw IOException("Couldn't send script/function to the remote host because the connection has been closed");
+        if (!conn_.isNull())
+            conn = conn_;
+        sessionId = sessionId_;
+        littleEndian = littleEndian_;
+        myGen = closeGen_;
+    }
+    ConditionalGilRelease gil;
 
     //RecordTime record("Db.server");
     string body;
@@ -712,7 +888,7 @@ py::object DBConnectionImpl::runPy(
         body.append("\n");
         body.append(Util::isLittleEndian() ? "1" : "0");
     }
-    string out("API2 " + sessionId_ + " ");
+    string out("API2 " + sessionId + " ");
     out.append(Util::convert((int)body.size()));
     long flag = generateRequestFlag(requestCompress, clearMemory, requestFormat, pickleTableToList, disableDecimal);
     DLOG("runPy flag: ", flag);
@@ -730,7 +906,7 @@ py::object DBConnectionImpl::runPy(
     IO_ERR ret;
     if (argCount > 0) {
         validateRequestArguments(args);
-        DataOutputStreamSP outStream = new DataOutputStream(conn_);
+        DataOutputStreamSP outStream = new DataOutputStream(conn);
         ConstantMarshallFactory marshallFactory(outStream);
         bool requestHeaderWritten = false;
         for (int i = 0; i < argCount; ++i) {
@@ -770,17 +946,21 @@ py::object DBConnectionImpl::runPy(
         }
     } else {
         size_t actualLength;
-        ret = conn_->write(out.c_str(), out.size(), actualLength);
+        ret = conn->write(out.c_str(), out.size(), actualLength);
         if (ret != OK) {
             close();
             throw IOException("Couldn't send script/function to the remote host because the connection has been closed");
         }
     }
     if(asynTask_){
+        if (!isPythonAlive()) {
+            return py::object();
+        }
+        py::gil_scoped_acquire pgil;
         return py::none();
     }
-    DataInputStreamSP in = new DataInputStream(conn_);
-    if (littleEndian_ != (char)Util::isLittleEndian())
+    DataInputStreamSP in = new DataInputStream(conn);
+    if (littleEndian != (char)Util::isLittleEndian())
         in->enableReverseIntegerByteOrder();
 
     string line;
@@ -808,7 +988,11 @@ py::object DBConnectionImpl::runPy(
         close();
         throw IOException("Received invalid header: "+line);
     }
-    sessionId_ = headers[0];
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (isConnected_ && closeGen_ == myGen)
+            sessionId_ = headers[0];
+    }
     int numObject = atoi(headers[1].c_str());
 
     DLOG("runPy OK?");
@@ -822,8 +1006,11 @@ py::object DBConnectionImpl::runPy(
     }
 
     if (numObject == 0) {
+        if (!isPythonAlive()) {
+            return py::object();
+        }
+        py::gil_scoped_acquire pgil;
         if (withTableSchema) {
-            py::gil_scoped_acquire pgil;
             return py::make_tuple(py::none(), py::none());
         }
         return py::none();
@@ -840,6 +1027,9 @@ py::object DBConnectionImpl::runPy(
     DLOG("runPy form",form);
     if (form & 32) {
         if (protocol_ == PROTOCOL_ARROW) {
+            if (!isPythonAlive()) {
+                return py::object();
+            }
             InputStreamWrapper wrapper = InputStreamWrapper();
             wrapper.setInputStream(in);
             py::gil_scoped_acquire pgil;
@@ -849,6 +1039,9 @@ py::object DBConnectionImpl::runPy(
             return pa;
         }
         if (protocol_ == PROTOCOL_PICKLE) {
+            if (!isPythonAlive()) {
+                return py::object();
+            }
             py::gil_scoped_acquire pgil;
 #if (PY_MINOR_VERSION >= 6) && (PY_MINOR_VERSION <= 12)
             DLOG("runPy pickle",retFlag);
@@ -892,17 +1085,26 @@ py::object DBConnectionImpl::runPy(
             DLOG("runPy ",script," invalid form",form);
             //FIXME: ignore it now until server fix this bug.
             in->reset(0);
-            conn_->skipAll();
+            conn->skipAll();
+            if (!isPythonAlive()) {
+                return py::object();
+            }
+            py::gil_scoped_acquire pgil;
             return py::none();
         }
         DLOG("runPy unmarshall",form);
         bool unmarshallRet = unmarshall->start(retFlag, true, ret);
-        result = unmarshall->getConstant();
+        ConstantSP parsed = unmarshall->getConstant();
         unmarshall->reset();
         if (!unmarshallRet) {
             close();
             throw IOException("Failed to parse the incoming object with IO error type " + std::to_string(ret), ret);
         }
+        if (!parsed.isNull())
+            result = parsed;
+    }
+    if (!isPythonAlive()) {
+        return py::object();
     }
     py::gil_scoped_acquire pgil;
 

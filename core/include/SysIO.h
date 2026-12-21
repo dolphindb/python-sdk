@@ -9,6 +9,8 @@
 
 #include <iostream>
 #include <string>
+#include <atomic>
+#include <mutex>
 #include "SmartPointer.h"
 #include "Types.h"
 #include "Concurrent.h"
@@ -67,6 +69,7 @@ public:
 	IO_ERR connect();
 	IO_ERR sslConnect();
 	IO_ERR close();
+	void abort();
 	Socket* accept();
 	SOCKET getHandle();
 	bool isBlockingMode() const {return blocking_;}
@@ -96,6 +99,8 @@ private:
 	string host_;
 	int port_;
 	SOCKET handle_{INVALID_SOCKET};
+	std::mutex handleMutex_;
+	std::atomic<bool> aborted_{false};
 	bool blocking_;
 	bool autoClose_;
 	bool enableSSL_;

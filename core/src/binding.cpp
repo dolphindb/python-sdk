@@ -2,6 +2,8 @@
 // Created by jccai on 3/28/19.
 //
 
+#include "Auth.h"
+#include "PyGilGuard.h"
 #include "Concurrent.h"
 #include "Constant.h"
 #include "DolphinDB.h"
@@ -31,6 +33,7 @@
 #include <pybind11/gil.h>
 #include <pybind11/pytypes.h>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -67,7 +70,9 @@ using converter::Type;
 #ifndef MAC
     #define TRY                     try {
 
-    #define CATCH_EXCEPTION(text)   } catch (std::exception &ex) { \
+    #define CATCH_EXCEPTION(text)   } catch (const ddb::AuthenticationException &) { \
+                                        throw; \
+                                    } catch (std::exception &ex) { \
                                         throw std::runtime_error(std::string(text) + ex.what()); \
                                     } catch (...) { \
                                         throw std::runtime_error(std::string(text) + " unknow exception."); \
@@ -431,16 +436,136 @@ ddb::REQUEST_COMPRESSION parseRequestCompression(const py::handle &compress, ddb
 class PyDBConnection;
 void signal_handler_fun(int signum);
 
+class SafePyCallback {
+public:
+    SafePyCallback(py::object fn, std::string defaultTokenType, int defaultExpiresIn)
+        : fn_(new py::object(std::move(fn)),
+              [](py::object *p) {
+                  if (!p) {
+                      return;
+                  }
+                  if (!ddb::isPythonAlive()) {
+                      p->release();
+                      delete p;
+                  } else {
+                      py::gil_scoped_acquire gil;
+                      delete p;
+                  }
+              }),
+          defaultTokenType_(defaultTokenType.empty() ? "Bearer" : std::move(defaultTokenType)),
+          defaultExpiresIn_(defaultExpiresIn > 0 ? defaultExpiresIn : 3600) {}
+    SafePyCallback(const SafePyCallback &) = default;
+    SafePyCallback(SafePyCallback &&) noexcept = default;
+    SafePyCallback &operator=(const SafePyCallback &) = default;
+    SafePyCallback &operator=(SafePyCallback &&) noexcept = default;
+    ~SafePyCallback() = default;
+
+    ddb::OAuthTokenInfo operator()() const {
+        if (!ddb::isPythonAlive()) {
+            throw ddb::AuthenticationException("Python interpreter is shutting down.");
+        }
+        py::gil_scoped_acquire gil;
+        if (!ddb::isPythonAlive()) {
+            throw ddb::AuthenticationException("Python interpreter is shutting down.");
+        }
+        try {
+            py::object res = (*fn_)();
+            ddb::OAuthTokenInfo info;
+            info.tokenType = defaultTokenType_;
+            info.expiresIn = defaultExpiresIn_;
+            if (py::isinstance<py::dict>(res)) {
+                py::dict d = res.cast<py::dict>();
+                if (!d.contains("access_token") || d["access_token"].is_none()) {
+                    throw ddb::AuthenticationException("token_provider dict must contain a non-empty access_token.");
+                }
+                info.accessToken = d["access_token"].cast<std::string>();
+                if (d.contains("token_type") && !d["token_type"].is_none()) {
+                    info.tokenType = d["token_type"].cast<std::string>();
+                }
+                if (d.contains("expires_in") && !d["expires_in"].is_none()) {
+                    info.expiresIn = parseExpiresIn(d["expires_in"]);
+                }
+            } else {
+                if (!py::hasattr(res, "access_token")) {
+                    throw ddb::AuthenticationException("token_provider must return an OAuthToken or dict.");
+                }
+                py::object tokObj = res.attr("access_token");
+                if (tokObj.is_none()) {
+                    throw ddb::AuthenticationException("token_provider returned empty access_token.");
+                }
+                info.accessToken = tokObj.cast<std::string>();
+                if (py::hasattr(res, "token_type")) {
+                    py::object ttObj = res.attr("token_type");
+                    if (!ttObj.is_none()) {
+                        info.tokenType = ttObj.cast<std::string>();
+                    }
+                }
+                if (py::hasattr(res, "expires_in")) {
+                    py::object expObj = res.attr("expires_in");
+                    if (!expObj.is_none()) {
+                        info.expiresIn = parseExpiresIn(expObj);
+                    }
+                }
+            }
+            if (info.accessToken.empty()) {
+                throw ddb::AuthenticationException("token_provider returned empty access_token.");
+            }
+            if (info.tokenType.empty()) {
+                info.tokenType = defaultTokenType_;
+            }
+            if (info.expiresIn <= 0) {
+                throw ddb::AuthenticationException("token_provider expires_in must be positive.");
+            }
+            return info;
+        } catch (const ddb::AuthenticationException &) {
+            throw;
+        } catch (py::error_already_set &e) {
+            std::string msg = e.what();
+            throw ddb::AuthenticationException("token_provider failed: " + msg);
+        } catch (const std::exception &e) {
+            throw ddb::AuthenticationException(std::string("Invalid token_provider return value: ") + e.what());
+        }
+    }
+
+private:
+    static int parseExpiresIn(const py::handle &exp) {
+        if (py::isinstance<py::bool_>(exp)) {
+            throw ddb::AuthenticationException("token_provider expires_in must be an integer.");
+        }
+        if (py::isinstance<py::str>(exp)) {
+            std::string s = exp.cast<std::string>();
+            if (s.empty()) {
+                throw ddb::AuthenticationException("token_provider expires_in must not be empty.");
+            }
+            std::size_t pos = 0;
+            int val = std::stoi(s, &pos, 10);
+            if (pos != s.size()) {
+                throw ddb::AuthenticationException("token_provider expires_in string must be a valid integer.");
+            }
+            return val;
+        }
+        if (py::isinstance<py::int_>(exp)) {
+            return exp.cast<int>();
+        }
+        throw ddb::AuthenticationException("token_provider expires_in must be an integer or numeric string.");
+    }
+
+    std::shared_ptr<py::object> fn_;
+    std::string defaultTokenType_;
+    int defaultExpiresIn_;
+};
+
 class EXPORT_DECL DBConnectionPoolImpl {
 public:
     DBConnectionPoolImpl(const std::string &hostName, int port, int threadNum = 10, const std::string &userId = "",
                          const std::string &password = "", bool loadBalance = false, bool highAvailability = false,
                          bool compress = false, bool reConnect = false, int parser = ddb::PARSER_TYPE::PARSER_DOLPHINDB,
                          int protocol = ddb::PROTOCOL_PICKLE, bool show_output = true, int sqlStd = 0,
-                         int tryReconnectNums = -1, bool usePublicName = false, int netTimeout = 3000)
+                         int tryReconnectNums = -1, bool usePublicName = false, int netTimeout = 3000,
+                         std::shared_ptr<ddb::AuthState> auth = nullptr, bool enableSSL = false)
         : dbConnectionPool_(hostName, port, threadNum, userId, password, loadBalance, highAvailability, compress,
                             reConnect, (ddb::PARSER_TYPE)parser, ddb::PROTOCOL(protocol), show_output, sqlStd,
-                            tryReconnectNums, usePublicName, std::chrono::milliseconds{netTimeout}),
+                            tryReconnectNums, usePublicName, std::chrono::milliseconds{netTimeout}, std::move(auth), enableSSL),
           host_(hostName), port_(port), threadNum_(threadNum), userId_(userId), password_(password) {}
     ~DBConnectionPoolImpl() {}
     py::object run(const std::string &script, int taskId, const py::args &args,
@@ -502,12 +627,26 @@ public:
         CATCH_EXCEPTION("<Exception> in getData: ")
         return result;
     }
-    void shutDown() {
+    void shutDown(bool abortInFlight = false) {
+        if (dbConnectionPool_.isCurrentWorkerThread()) {
+            throw ddb::RuntimeException("Cannot call shutDown() from a DBConnectionPool worker thread.");
+        }
+        if (dbConnectionPool_.isInMatchingAuthCallback()) {
+            throw ddb::RuntimeException("Cannot call shutDown() from within an authentication callback.");
+        }
         host_ = "";
         port_ = 0;
         userId_ = "";
         password_ = "";
-        dbConnectionPool_.shutDown();
+        dbConnectionPool_.shutDown(abortInFlight);
+    }
+
+    bool isWorkerThread() const {
+        return dbConnectionPool_.isCurrentWorkerThread();
+    }
+
+    bool isInCallback() const {
+        return dbConnectionPool_.isInMatchingAuthCallback();
     }
 
     py::object getSessionId() {
@@ -624,6 +763,7 @@ public:
     const std::string get_password() { return dbConnection_.getPassword(); }
 
     bool is_alive() {
+        py::gil_scoped_release release;
         std::vector<dolphindb::ConstantSP> args;
         try {
             ddb::ConstantSP ret = dbConnection_.run("version", args);
@@ -633,7 +773,10 @@ public:
         }
     }
 
-    bool connect(py::dict config) {
+    bool is_closed() const { return dbConnection_.isClosed(); }
+
+    bool connect(py::dict config, std::shared_ptr<ddb::AuthState> auth = nullptr,
+                 std::optional<uint64_t> connect_gen = std::nullopt) {
         const std::string &host = config["host"].cast<std::string>();
         const int &port = config["port"].cast<int>();
         const std::string &user_id = config["userid"].cast<std::string>();
@@ -648,10 +791,11 @@ public:
         const auto timeout = std::chrono::milliseconds(config["timeout"].cast<int>());
         const bool &use_public_name = config["use_public_name"].cast<bool>();
         bool is_success = false;
-        py::gil_scoped_release release;
+        std::optional<uint64_t> connectGen = connect_gen ? connect_gen : dbConnection_.captureConnectGeneration();
+        ddb::ConditionalGilRelease release;
         TRY is_success = dbConnection_.connect(host, port, user_id, password, startup, high_availabilty,
                                                high_availabilty_sites, keep_alive_time, reconnect, try_reconnect_nums,
-                                               net_timeout, timeout, use_public_name);
+                                               net_timeout, timeout, use_public_name, std::move(auth), connectGen);
         CATCH_EXCEPTION("<Exception> in connect: ")
         return is_success;
     }
@@ -669,7 +813,14 @@ public:
         CATCH_EXCEPTION("<Exception> in login: ")
     }
 
-    void close() { dbConnection_.close(); }
+    uint64_t capture_connect_generation() const {
+        return dbConnection_.captureConnectGeneration();
+    }
+
+    void close() {
+        ddb::ConditionalGilRelease release;
+        dbConnection_.close();
+    }
 
     py::object upload(const py::dict &namedObjects) {
         vector<std::string> names;
@@ -1049,6 +1200,8 @@ public:
         }
     }
 
+    bool has_custom_auth() const { return dbConnection_.hasCustomAuth(); }
+
     ~PyDBConnection() {}
 
     ddb::DBConnection &getConnection() { return dbConnection_; }
@@ -1071,6 +1224,9 @@ void signal_handler_fun(int  /*signum*/) {
         PyDBConnection::isSigint_ = true;
 
         for (auto &item : PyDBConnection::runningMap_) {
+            if (item.first->has_custom_auth()) {
+                continue;
+            }
             PyDBConnection *session = new PyDBConnection(false, false, 7200, false, ddb::PARSER_TYPE::PARSER_DOLPHINDB, ddb::PROTOCOL_DDB);
             session->connect_internal(item.first->get_host_name(), item.first->get_port(), item.first->get_user_id(), item.first->get_password());
             string id = item.first->get_session_id();
@@ -1161,13 +1317,15 @@ public:
         TRY
             if (CHECK_INS(table, pd_dataframe_)) {
                 py::object dataFrame = convertAppenderInputToDataFrame(table, colNames);
-                insertRows = autoFitTableAppender_.append(
-                    Converter::toDolphinDB_Table_fromDataFrame(dataFrame, checker));
+                ddb::TableSP ddbTable = Converter::toDolphinDB_Table_fromDataFrame(dataFrame, checker);
+                py::gil_scoped_release release;
+                insertRows = autoFitTableAppender_.append(ddbTable);
             } else {
                 if (!isArrowProtocol(session_.getConnection())) {
                     py::object dataFrame = convertAppenderInputToDataFrame(table, colNames);
-                    insertRows = autoFitTableAppender_.append(
-                        Converter::toDolphinDB_Table_fromDataFrame(dataFrame, checker));
+                    ddb::TableSP ddbTable = Converter::toDolphinDB_Table_fromDataFrame(dataFrame, checker);
+                    py::gil_scoped_release release;
+                    insertRows = autoFitTableAppender_.append(ddbTable);
                     return insertRows;
                 }
                 py::object arrowTable =
@@ -1193,15 +1351,19 @@ class EXPORT_DECL AutoFitTableUpsert{
 public:
     AutoFitTableUpsert(const std::string dbUrl, const std::string tableName, PyDBConnection & session,
                 bool ignoreNull = false, const py::list& keyColNames = py::list(0), const py::list& sortColumns = py::list(0))
-            : session_(session), autoFitTableUpsert_(dbUrl,tableName,session.getConnection(),ignoreNull,
-                        pylist2Stringvector(keyColNames).get(),
-                        pylist2Stringvector(sortColumns).get()){}
+            : session_(session) {
+        auto keyCols = pylist2Stringvector(keyColNames);
+        auto sortCols = pylist2Stringvector(sortColumns);
+        py::gil_scoped_release release;
+        autoFitTableUpsert_.reset(new ddb::AutoFitTableUpsert(
+            dbUrl, tableName, session.getConnection(), ignoreNull, keyCols.get(), sortCols.get()));
+    }
     int upsert(py::object table){
         if (!CHECK_INS(table, pd_dataframe_) && !isPyArrowTable(table))
             throw std::runtime_error(std::string("table must be a DataFrame or pyarrow.Table!"));
         int insertRows = 0;
-        vector<ddb::Type> colTypes = autoFitTableUpsert_.getColTypes();
-        vector<std::string> colNames = autoFitTableUpsert_.getColNames();
+        vector<ddb::Type> colTypes = autoFitTableUpsert_->getColTypes();
+        vector<std::string> colNames = autoFitTableUpsert_->getColNames();
         ddb::TableChecker checker;
         for(int i=0;i<colTypes.size();++i){
             checker[colNames[i]] = colTypes[i];
@@ -1209,13 +1371,15 @@ public:
         TRY
             if (CHECK_INS(table, pd_dataframe_)) {
                 py::object dataFrame = convertAppenderInputToDataFrame(table, colNames);
-                insertRows = autoFitTableUpsert_.upsert(
-                    Converter::toDolphinDB_Table_fromDataFrame(dataFrame, checker));
+                ddb::TableSP ddbTable = Converter::toDolphinDB_Table_fromDataFrame(dataFrame, checker);
+                py::gil_scoped_release release;
+                insertRows = autoFitTableUpsert_->upsert(ddbTable);
             } else {
                 if (!isArrowProtocol(session_.getConnection())) {
                     py::object dataFrame = convertAppenderInputToDataFrame(table, colNames);
-                    insertRows = autoFitTableUpsert_.upsert(
-                        Converter::toDolphinDB_Table_fromDataFrame(dataFrame, checker));
+                    ddb::TableSP ddbTable = Converter::toDolphinDB_Table_fromDataFrame(dataFrame, checker);
+                    py::gil_scoped_release release;
+                    insertRows = autoFitTableUpsert_->upsert(ddbTable);
                     return insertRows;
                 }
                 py::object arrowTable =
@@ -1224,7 +1388,7 @@ public:
                 args.emplace_back(
                     ddb::RequestArgument::fromArrowTable(ddb::PythonObjectHolder(arrowTable)));
                 py::object result = session_.getConnection().runPy(
-                    autoFitTableUpsert_.getUpsertScript(), args, DEFAULT_PRIORITY,
+                    autoFitTableUpsert_->getUpsertScript(), args, DEFAULT_PRIORITY,
                     DEFAULT_PARALLELISM, 0, false,
                     ddb::REQUEST_FORMAT_ARROW_RETURN_LIMIT);
                 insertRows = result.is_none() ? 0 : result.cast<int>();
@@ -1239,7 +1403,7 @@ private:
         return psites;
     }
     PyDBConnection &session_;
-    ddb::AutoFitTableUpsert autoFitTableUpsert_;
+    std::unique_ptr<ddb::AutoFitTableUpsert> autoFitTableUpsert_;
 };
 
 class EXPORT_DECL BatchTableWriter{
@@ -2317,15 +2481,41 @@ PYBIND11_MODULE(_dolphindbcpp, m) {
 
     m.add_object("default_logger", py::cast(dolphindb::DLogger::defaultLogger_));
 
+    py::class_<ddb::AuthState, std::shared_ptr<ddb::AuthState>>(m, "_AuthState")
+        .def_static("create_ticket", &ddb::AuthState::createTicket, py::arg("ticket"))
+        .def_static(
+            "create_oauth",
+            [](const std::string &accessToken, const std::string &tokenType, int expiresIn,
+               py::object tokenProvider, int refreshMarginSeconds) {
+                std::function<ddb::OAuthTokenInfo()> provider;
+                if (!tokenProvider.is_none()) {
+                    if (!PyCallable_Check(tokenProvider.ptr())) {
+                        throw py::type_error("token_provider must be callable.");
+                    }
+                    SafePyCallback cb(std::move(tokenProvider), tokenType, expiresIn);
+                    provider = [cb = std::move(cb)]() mutable { return cb(); };
+                }
+                return ddb::AuthState::createOAuth(accessToken, tokenType, expiresIn, std::move(provider), refreshMarginSeconds);
+            },
+            py::arg("access_token"),
+            py::arg("token_type"),
+            py::arg("expires_in"),
+            py::arg("token_provider") = py::none(),
+            py::arg("refresh_margin_seconds") = 60
+        );
+
     py::class_<DBConnectionPoolImpl>(m, "dbConnectionPoolImpl")
         .def(py::init<const std::string &, int, int, const std::string &, const std::string &, bool, bool, bool, bool,
-                      int, int, bool, int, int, bool, int>(),
+                      int, int, bool, int, int, bool, int, std::shared_ptr<ddb::AuthState>, bool>(),
              py::arg("hostName"), py::arg("port"), py::arg("threadNum"),
              py::arg("userId"), py::arg("password"), py::arg("loadBalance"),
              py::arg("highAvailability"), py::arg("compress"), py::arg("reConnect"),
              py::arg("parser"), py::arg("protocol"), py::arg("show_output"),
              py::arg("sqlStd"), py::arg("tryReconnectNums"), py::arg("usePublicName"),
-             py::arg("netTimeout") = 3000)
+             py::arg("netTimeout") = 3000,
+             py::arg("auth") = nullptr,
+             py::arg("enableSSL") = false,
+             py::call_guard<py::gil_scoped_release>())
         .def("run", &DBConnectionPoolImpl::run,
             py::arg("script"),
             py::arg("taskId"),
@@ -2337,14 +2527,18 @@ PYBIND11_MODULE(_dolphindbcpp, m) {
             py::arg("disableDecimal") = py::none(),
             py::arg("compress") = py::none()
         )
-        .def("isFinished",(bool(DBConnectionPoolImpl::*)(int)) & DBConnectionPoolImpl::isFinished)
-        .def("getData",(py::object(DBConnectionPoolImpl::*)(int)) & DBConnectionPoolImpl::getData)
-        .def("shutDown",&DBConnectionPoolImpl::shutDown)
+        .def("isFinished",(bool(DBConnectionPoolImpl::*)(int)) & DBConnectionPoolImpl::isFinished, py::arg("taskId"))
+        .def("getData",(py::object(DBConnectionPoolImpl::*)(int)) & DBConnectionPoolImpl::getData, py::arg("taskId"))
+        .def("shutDown", &DBConnectionPoolImpl::shutDown, py::arg("abort_in_flight") = false)
+        .def("isWorkerThread", &DBConnectionPoolImpl::isWorkerThread)
+        .def("isInCallback", &DBConnectionPoolImpl::isInCallback)
         .def("getSessionId",&DBConnectionPoolImpl::getSessionId);
 
     py::class_<PyDBConnection>(m, "sessionimpl")
         .def(py::init<bool, bool, int, bool, int, int, bool, int>())
-        .def("connect", &PyDBConnection::connect)
+        .def("connect", &PyDBConnection::connect, py::arg("config"), py::arg("auth") = nullptr,
+             py::arg("connect_gen") = py::none())
+        .def("capture_connect_generation", &PyDBConnection::capture_connect_generation)
         .def("login", &PyDBConnection::login)
         .def("close", &PyDBConnection::close)
         .def("run", &PyDBConnection::run, py::arg("script"), py::kw_only(), py::arg("clearMemory") = py::none(),
@@ -2375,6 +2569,7 @@ PYBIND11_MODULE(_dolphindbcpp, m) {
         // .def_property_readonly("userid", &PyDBConnection::get_user_id)
         // .def_property_readonly("passwd", &PyDBConnection::get_password)
         .def_property_readonly("is_alive", &PyDBConnection::is_alive)
+        .def_property_readonly("is_closed", &PyDBConnection::is_closed)
         .def_property("startup", &PyDBConnection::get_startup, &PyDBConnection::set_startup);
 
     py::class_<PyStreamDeserializer>(m, "streamDeserializer")
@@ -2387,11 +2582,13 @@ PYBIND11_MODULE(_dolphindbcpp, m) {
         .def("hasNext", (py::bool_(BlockReader::*)())&BlockReader::hasNext);
 
     py::class_<PartitionedTableAppender>(m, "partitionedTableAppender")
-        .def(py::init<const std::string &,const std::string &,const std::string &,DBConnectionPoolImpl&>())
+        .def(py::init<const std::string &,const std::string &,const std::string &,DBConnectionPoolImpl&>(),
+             py::call_guard<py::gil_scoped_release>())
         .def("append", &PartitionedTableAppender::append);
 
     py::class_<AutoFitTableAppender>(m, "autoFitTableAppender")
-        .def(py::init<const std::string &, const std::string&, PyDBConnection&>())
+        .def(py::init<const std::string &, const std::string&, PyDBConnection&>(),
+             py::call_guard<py::gil_scoped_release>())
         .def("append", &AutoFitTableAppender::append);
 
     py::class_<AutoFitTableUpsert>(m, "autoFitTableUpsert")

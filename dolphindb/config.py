@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, GetCoreSchemaHandler, model_validator, fi
 from pydantic_core import core_schema
 
 from ._core import DolphinDBRuntime
+from .auth import BaseAuth, _validate_auth
 
 from ._hints import (
     Generic,
@@ -131,10 +132,13 @@ class ConnectionSetting(CustomBaseModel):
 
 
 class ConnectionConfig(CustomBaseModel):
+    model_config = ConfigDict(**custom_config_dict, arbitrary_types_allowed=True)
+
     host: str
     port: int
     userid: str = Field("", alias="userId")
     password: str = ""
+    auth: Optional[BaseAuth] = Field(default=None, exclude=True, repr=False)
 
     startup: str = ""
     enable_high_availability: bool = False
@@ -168,6 +172,14 @@ class ConnectionConfig(CustomBaseModel):
     def check_try_reconnect_nums(self):
         if self.try_reconnect_nums is None:
             self.try_reconnect_nums = -1
+        return self
+
+    @model_validator(mode='after')
+    def check_auth_credentials(self):
+        if self.auth is not None:
+            _validate_auth(self.auth)
+            if self.userid or self.password:
+                raise ValueError("Cannot specify both 'auth' and 'userid'/'password'.")
         return self
 
     @field_validator("net_timeout", "timeout", mode="before")

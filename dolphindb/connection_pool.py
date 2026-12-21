@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import sys
 import weakref
 import time
@@ -8,6 +9,7 @@ from threading import RLock, Thread, Lock
 from pydantic import Field, model_validator
 
 from ._core import DolphinDBRuntime
+from .auth import BaseAuth, _validate_auth
 from ._hints import List, Literal, Optional, Union, Set
 from .settings import (
     PROTOCOL_ARROW,
@@ -26,6 +28,21 @@ from .global_config import _get_default_net_timeout
 
 
 ddbcpp = DolphinDBRuntime()._ddbcpp
+_ACTIVE_POOLS: "weakref.WeakSet[DBConnectionPool]" = weakref.WeakSet()
+_ACTIVE_POOLS_LOCK = Lock()
+
+
+def _shutdown_active_pools():
+    with _ACTIVE_POOLS_LOCK:
+        pools = list(_ACTIVE_POOLS)
+    for pool in pools:
+        try:
+            pool._shutdown_on_exit()
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_active_pools)
 
 
 class DBConnectionPool(object):
@@ -52,6 +69,8 @@ class DBConnectionPool(object):
         sqlStd: an enum specifying the syntax to parse input SQL scripts. Three parsing syntaxes are supported: DolphinDB (default), Oracle, and MySQL.
         tryReconnectNums: the number of reconnection attempts when reconnection is enabled. If high availability mode is on, it will retry tryReconnectNums times for each node. None means unlimited reconnection attempts. Defaults to None.
         parser: the type of parser used by the server when parsing scripts. Available options: "dolphindb", "python", "kdb". Defaults to ParserType.Default, which is equivalant to "dolphindb".
+        auth: a TicketAuth or OAuthTokenAuth instance for unified authentication. Defaults to None.
+        enableSSL: whether to enable SSL encrypted communication. Defaults to False.
 
     Note:
         If the parameter python is True, the script is parsed in Python rather than DolphinDB language.
@@ -78,10 +97,17 @@ class DBConnectionPool(object):
         tryReconnectNums: Optional[int] = None,
         parser: Union[ParserType, Literal["dolphindb", "python", "kdb"]] = ParserType.Default,
         usePublicName: bool = False,
+        auth: Optional[BaseAuth] = None,
+        enableSSL: bool = False,
     ):
         """Constructor of DBConnectionPool, including the number of threads, load balancing, high availability, reconnection, compression and Pickle protocol."""
         userid = userid if userid is not None else ""
         password = password if password is not None else ""
+
+        if auth is not None:
+            _validate_auth(auth)
+            if userid or password:
+                raise ValueError("Cannot specify both 'auth' and 'userid'/'password'.")
 
         if protocol == PROTOCOL_DEFAULT:
             protocol = default_protocol
@@ -127,20 +153,57 @@ class DBConnectionPool(object):
             tryReconnectNums,
             usePublicName,
             net_timeout_ms,
+            auth._cpp_state if auth is not None else None,
+            enableSSL,
         )
         self.host = host
         self.port = port
         self.userid = userid
         self.password = password
+        self.auth = auth
         self.taskId = 0
         self.loop = None
         self.thread = None
         self.protocol = protocol
         self.shutdown_flag = False
+        with _ACTIVE_POOLS_LOCK:
+            _ACTIVE_POOLS.add(self)
 
     def __del__(self):
+        if sys is None or sys.is_finalizing():
+            pool = getattr(self, "pool", None)
+            if pool is not None:
+                try:
+                    pool.shutDown(True)
+                except Exception:
+                    pass
+                self.pool = None
+            return
         if hasattr(self, "pool") and self.pool is not None:
             self.shutDown()
+
+    def _require_pool(self, *, allow_shutting_down: bool = False):
+        pool = self.pool
+        if pool is None or (not allow_shutting_down and self.shutdown_flag):
+            raise RuntimeError("DBConnectionPool has been shut down.")
+        return pool
+
+    def _start_loop_locked(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = Thread(target=self.__start_thread_loop, args=(self.loop,))
+        self.thread.daemon = True
+        self.thread.start()
+
+    async def _drain_and_stop_loop(self, loop):
+        current = asyncio.current_task(loop)
+        pending = [t for t in asyncio.all_tasks(loop) if t is not current and not t.done()]
+        if pending:
+            _, still_pending = await asyncio.wait(pending, timeout=1.0)
+            for task in still_pending:
+                task.cancel()
+            if still_pending:
+                await asyncio.wait(still_pending, timeout=1.0)
+        loop.stop()
 
     async def run(
         self,
@@ -188,11 +251,13 @@ class DBConnectionPool(object):
             if not isinstance(parallelism, int) or parallelism <= 0:
                 raise RuntimeError("parallelism must be an integer greater than 0")
 
-        self.mutex.acquire()
-        self.taskId = self.taskId + 1
-        tid = self.taskId
-        self.mutex.release()
-        self.pool.run(
+        with self.mutex:
+            cpp_pool = self.pool
+            if cpp_pool is None or self.shutdown_flag:
+                raise RuntimeError("DBConnectionPool has been shut down.")
+            self.taskId = self.taskId + 1
+            tid = self.taskId
+        cpp_pool.run(
             script,
             tid,
             *args,
@@ -204,11 +269,11 @@ class DBConnectionPool(object):
             compress=compress,
         )
         while True:
-            isFinished = self.pool.isFinished(tid)
+            isFinished = cpp_pool.isFinished(tid)
             if isFinished == 0:
                 await asyncio.sleep(0.01)
             else:
-                return self.pool.getData(tid)
+                return cpp_pool.getData(tid)
 
     def addTask(self, script: str, taskId: int, *args, **kwargs):
         """Add a task and specify the task ID to execute the script.
@@ -227,7 +292,7 @@ class DBConnectionPool(object):
         Returns:
             execution result.
         """
-        return self.pool.run(script, taskId, *args, **kwargs)
+        return self._require_pool().run(script, taskId, *args, **kwargs)
 
     def isFinished(self, taskId: int) -> bool:
         """Get the completion status of the specified task.
@@ -238,7 +303,7 @@ class DBConnectionPool(object):
         Returns:
             True if the task is finished, otherwise False.
         """
-        return self.pool.isFinished(taskId)
+        return self._require_pool(allow_shutting_down=True).isFinished(taskId)
 
     def getData(self, taskId: int):
         """Get data of the specified task.
@@ -252,7 +317,7 @@ class DBConnectionPool(object):
         Note:
             For each task, the data can only be obtained once and will be cleared immediately after the data is obtained.
         """
-        return self.pool.getData(taskId)
+        return self._require_pool(allow_shutting_down=True).getData(taskId)
 
     def __start_thread_loop(self, loop):
         asyncio.set_event_loop(loop)
@@ -264,17 +329,18 @@ class DBConnectionPool(object):
         Raises:
             the event loop has been created.
         """
-        if self.loop is not None:
-            raise RuntimeError("Event loop is already started!")
-        self.loop = asyncio.new_event_loop()
-        self.thread = Thread(target=self.__start_thread_loop, args=(self.loop,))
-        self.thread.daemon = True
-        self.thread.start()
+        with self.mutex:
+            if self.shutdown_flag or self.pool is None:
+                raise RuntimeError("DBConnectionPool has been shut down.")
+            if self.loop is not None:
+                raise RuntimeError("Event loop is already started!")
+            self._start_loop_locked()
 
     async def stopLoop(self):
         """Stop the event loop."""
         await asyncio.sleep(0.01)
-        self.loop.stop()
+        if self.loop is not None:
+            self.loop.stop()
 
     def runTaskAsync(self, script: str, *args, **kwargs) -> Future:
         """Execute script tasks asynchronously.
@@ -289,9 +355,12 @@ class DBConnectionPool(object):
         Returns:
             concurrent.futures.Future object for receiving data.
         """
-        if self.loop is None:
-            self.startLoop()
-        task = asyncio.run_coroutine_threadsafe(self.run(script, *args, **kwargs), self.loop)
+        with self.mutex:
+            if self.shutdown_flag or self.pool is None:
+                raise RuntimeError("DBConnectionPool has been shut down.")
+            if self.loop is None:
+                self._start_loop_locked()
+            task = asyncio.run_coroutine_threadsafe(self.run(script, *args, **kwargs), self.loop)
         return task
 
     @deprecated(instead="runTaskAsync")
@@ -313,26 +382,63 @@ class DBConnectionPool(object):
         """
         return self.runTaskAsync(script, *args, **kwargs)
 
-    def shutDown(self):
-        """Close the DBConnectionPool, stop the event loop and terminate all asynchronous tasks."""
+    def _stop_loop_and_pool(self, abort_in_flight: bool):
+        self.host = None
+        self.port = None
+        pool = self.pool
+        loop = self.loop
+        thread = self.thread
+        if pool is not None:
+            pool.shutDown(abort_in_flight)
+            self.pool = None
+        if loop is not None:
+            if thread is not None and thread.is_alive():
+                asyncio.run_coroutine_threadsafe(self._drain_and_stop_loop(loop), loop)
+                thread.join()
+            if loop.is_running():
+                loop.stop()
+            elif not loop.is_closed():
+                loop.close()
+        self.loop = None
+        self.thread = None
+        with _ACTIVE_POOLS_LOCK:
+            _ACTIVE_POOLS.discard(self)
+
+    def _shutdown_on_exit(self):
+        pool = self.pool
+        thread = self.thread
+        if pool is not None:
+            if pool.isWorkerThread() or pool.isInCallback():
+                return
+        if thread is not None and threading.current_thread() is thread:
+            return
         with self.mutex:
             if self.shutdown_flag:
                 return
             self.shutdown_flag = True
-        self.host = None
-        self.port = None
-        if self.loop is not None:
-            asyncio.run_coroutine_threadsafe(self.stopLoop(), self.loop)
-            self.thread.join()
-            if self.loop.is_running():
-                self.loop.stop()
-            else:
-                self.loop.close()
-        if self.pool is not None:
-            self.pool.shutDown()
-            self.pool = None
-        self.loop = None
-        self.thread = None
+        self._stop_loop_and_pool(abort_in_flight=True)
+
+    def shutDown(self):
+        """Close the DBConnectionPool, stop the event loop and terminate all asynchronous tasks.
+
+        Explicit shutDown() cancels unfinished connection/reconnection attempts, waits for normal
+        in-flight tasks to complete, and then releases resources. Calling it from a DBConnectionPool
+        worker thread, from within an authentication callback associated with this pool, or from
+        the DBConnectionPool event loop thread raises RuntimeError.
+        """
+        pool = self.pool
+        thread = self.thread
+        if pool is not None and pool.isWorkerThread():
+            raise RuntimeError("Cannot call shutDown() from a DBConnectionPool worker thread.")
+        if pool is not None and pool.isInCallback():
+            raise RuntimeError("Cannot call shutDown() from within an authentication callback.")
+        if thread is not None and threading.current_thread() is thread:
+            raise RuntimeError("Cannot call shutDown() from the DBConnectionPool event loop thread.")
+        with self.mutex:
+            if self.shutdown_flag:
+                return
+            self.shutdown_flag = True
+        self._stop_loop_and_pool(abort_in_flight=False)
 
     def getSessionId(self) -> List[str]:
         """Obtain Session ID of all sessions.
@@ -340,7 +446,7 @@ class DBConnectionPool(object):
         Returns:
             list of thread ID.
         """
-        return self.pool.getSessionId()
+        return self._require_pool().getSessionId()
 
     def is_shutdown(self) -> bool:
         with self.mutex:
@@ -357,6 +463,12 @@ class SimpleDBConnectionPoolConfig(ConnectionSetting, ConnectionConfig):
     def validate_pool_sizes(self):
         if self.min_pool_size > self.max_pool_size:
             raise ValueError("min_pool_size cannot be greater than max_pool_size.")
+        return self
+
+    @model_validator(mode='after')
+    def validate_auth_and_async(self):
+        if self.auth is not None and self.enable_async:
+            raise ValueError("auth cannot be used with enable_async=True.")
         return self
 
 

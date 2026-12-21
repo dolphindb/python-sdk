@@ -8,6 +8,8 @@ void Init_Module_Exception(py::module &m) {
 
     py::register_exception<ConversionException>(m, "ConversionError", m.attr("BindError").ptr());
 
+    py::register_exception<dolphindb::AuthenticationException>(m, "AuthenticationError", PyExc_RuntimeError);
+
 }
 
 

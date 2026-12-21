@@ -1,6 +1,9 @@
 #pragma once
 
 #include "ConstantImp.h"
+#include <cstdint>
+#include <mutex>
+#include <optional>
 #include <string>
 #include "RequestArgument.h"
 #include "pybind11/pybind11.h"
@@ -10,6 +13,8 @@
 namespace py = pybind11;
 
 namespace dolphindb {
+
+class DBConnection;
 
 std::string formatSeqNoSuffix(const std::string& clientId, long seqNum);
 
@@ -30,7 +35,7 @@ class EXPORT_DECL DBConnectionImpl {
 public:
     DBConnectionImpl(bool sslEnable = false, bool asynTask = false, bool compress = false, PARSER_TYPE parser = PARSER_TYPE::PARSER_DOLPHINDB, bool isReverseStreaming = false, int sqlStd = 0);
     ~DBConnectionImpl();
-    bool connect(const string& hostName, int port, const string& userId = "", const string& password = "",bool sslEnable = false, bool asynTask = false, bool compress= false, PARSER_TYPE parser = PARSER_TYPE::PARSER_DOLPHINDB, int netTimeout = -1, int timeout = -1);
+    bool connect(const string& hostName, int port, const string& userId = "", const string& password = "",bool sslEnable = false, bool asynTask = false, bool compress= false, PARSER_TYPE parser = PARSER_TYPE::PARSER_DOLPHINDB, int netTimeout = -1, int timeout = -1, std::optional<uint64_t> connectGen = std::nullopt);
     void login(const string& userId, const string& password, bool enableEncryption);
     ConstantSP run(const string& script, int priority = 4, int parallelism = 64, int fetchSize = 0, bool clearMemory = false, long seqNum = 0,
                    REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
@@ -39,7 +44,12 @@ public:
     ConstantSP upload(const string& name, const ConstantSP& obj);
     ConstantSP upload(vector<string>& names, vector<ConstantSP>& objs);
     void close();
-    bool isConnected() { return isConnected_; }
+    void cancelConnecting();
+    void cancelInFlight();
+    bool isConnected() {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return isConnected_;
+    }
     void getHostPort(string &host, int &port) {
         host = hostName_;
         port = port_;
@@ -87,12 +97,20 @@ public:
         timeout_ = timeout;
     }
     const string getSessionId() const {
+        std::lock_guard<std::mutex> lock(stateMutex_);
         return sessionId_;
     }
     PROTOCOL getProtocol() const {
         return protocol_;
     }
-    DataInputStreamSP getDataInputStream(){return inputStream_;}
+    uint64_t closeGeneration() const {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return closeGen_;
+    }
+    DataInputStreamSP getDataInputStream(){
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return inputStream_;
+    }
     std::shared_ptr<Logger> getMsgLogger() { return logger_; }
 private:
     bool resolveCompress(REQUEST_COMPRESSION mode) const;
@@ -113,7 +131,8 @@ private:
         bool pickleTableToList = false, bool disableDecimal = false, bool withTableSchema = false,
         long seqNum = 0, const converter::ArrayVectorToColumns &arrayVectorToColumns = {},
         REQUEST_COMPRESSION compression = REQUEST_COMPRESSION_DEFAULT);
-    bool connect();
+    bool connect(std::optional<uint64_t> connectGen = std::nullopt);
+    void cancelInFlightImpl(bool clearState, bool abortActive);
     void login();
 
 private:
@@ -140,6 +159,10 @@ private:
     int timeout_;
     DataInputStreamSP inputStream_;
     Mutex mutex_;
+    mutable std::mutex stateMutex_;
+    SocketSP connectingConn_;
+    SmartPointer<DBConnection> auxConn_;
+    uint64_t closeGen_{0};
     std::shared_ptr<Logger> logger_;
 };
 

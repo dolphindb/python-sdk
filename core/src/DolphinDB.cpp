@@ -17,6 +17,7 @@
 #include <regex>
 #include <vector>
 #include <pybind11/gil.h>
+#include "PyGilGuard.h"
 #include "Concurrent.h"
 #include "Constant.h"
 #include "Exceptions.h"
@@ -29,6 +30,7 @@
 #include "ConstantImp.h"
 #include "ConstantMarshall.h"
 #include "DolphinDB.h"
+#include "Auth.h"
 #include "ScalarImp.h"
 #include "DolphinDBImp.h"
 #include "Util.h"
@@ -129,8 +131,9 @@ DBConnection::DBConnection(DBConnection&& oth) :
 		initialScript_(std::move(oth.initialScript_)), ha_(oth.ha_), enableSSL_(oth.enableSSL_),
 		asynTask_(oth.asynTask_), compress_(oth.compress_), nodes_(std::move(oth.nodes_)),
 		lastConnNodeIndex_(oth.lastConnNodeIndex_), parser_(oth.parser_), protocol_(oth.protocol_),
-		reconnect_(oth.reconnect_), closed_(oth.closed_.load()), msg_(oth.msg_),
-		tryReconnectNums_(oth.tryReconnectNums_), runSeqNo_(oth.runSeqNo_), nodeMap_(std::move(oth.nodeMap_)) {}
+		reconnect_(oth.reconnect_), closed_(oth.closed_.load()), authenticating_(oth.authenticating_.load()),
+		connectingInProgress_(oth.connectingInProgress_.load()), msg_(oth.msg_),
+		tryReconnectNums_(oth.tryReconnectNums_), runSeqNo_(oth.runSeqNo_), nodeMap_(std::move(oth.nodeMap_)), authState_(std::move(oth.authState_)) {}
 
 DBConnection& DBConnection::operator=(DBConnection&& oth) {
     if (this == &oth) { return *this; }
@@ -150,10 +153,13 @@ DBConnection& DBConnection::operator=(DBConnection&& oth) {
 	protocol_ = oth.protocol_;
 	reconnect_ = oth.reconnect_;
 	closed_ = oth.closed_.load();
+	authenticating_.store(oth.authenticating_.load());
+	connectingInProgress_.store(oth.connectingInProgress_.load());
 	msg_ = oth.msg_;
 	tryReconnectNums_ = oth.tryReconnectNums_;
 	runSeqNo_ = oth.runSeqNo_;
     nodeMap_ = std::move(oth.nodeMap_);
+    authState_ = std::move(oth.authState_);
     return *this;
 }
 
@@ -165,13 +171,58 @@ bool DBConnection::connect(const string &hostName, int port, const string &userI
                            const string &startup, bool ha, const vector<string> &highAvailabilitySites,
                            int keepAliveTime, bool reconnect, int tryReconnectNums,
                            std::chrono::milliseconds netTimeout, std::chrono::milliseconds timeout,
-                           bool usePublicName) {
+                           bool usePublicName, std::shared_ptr<AuthState> authState,
+                           std::optional<uint64_t> connectGen) {
+    if (authenticating_.load()) {
+        throw AuthenticationException("Cannot invoke connect() on the same connection while authentication is in progress.");
+    }
+    if (authState && authState->mode != AuthMode::PASSWORD && asynTask_) {
+        throw std::invalid_argument("auth cannot be used with enable_async=True.");
+    }
+    bool canStart = true;
+    {
+        std::lock_guard<std::mutex> lock(connectMutex_);
+        uint64_t currentGen = conn_ ? conn_->closeGeneration() : 0;
+        if (connectGen && currentGen != *connectGen) {
+            canStart = false;
+        } else {
+            closed_ = false;
+        }
+    }
+    if (!canStart) {
+        return false;
+    }
+    struct ConnectFailureGuard {
+        DBConnection &self;
+        bool succeeded = false;
+        bool preserveReconnectState = false;
+        ~ConnectFailureGuard() {
+            if (!succeeded) {
+                if (preserveReconnectState && !self.closed_.load()) {
+                    self.closeCurrentConnection();
+                } else {
+                    self.close();
+                    self.nodes_.clear();
+                    self.uid_.clear();
+                    self.pwd_.clear();
+                    self.reconnect_ = false;
+                    self.authState_.reset();
+                }
+            }
+        }
+    } failureGuard{*this};
+    authState_ = std::move(authState);
+    const bool hasCustomAuth = authState_ && authState_->mode != AuthMode::PASSWORD;
     ha_ = ha;
-	uid_ = userId;
-	pwd_ = password;
+    if (authState_ && authState_->mode != AuthMode::PASSWORD) {
+        uid_.clear();
+        pwd_.clear();
+    } else {
+        uid_ = userId;
+        pwd_ = password;
+    }
     initialScript_ = startup;
 	reconnect_ = reconnect;
-	closed_ = false;
 	nodes_.clear();
 	lastConnNodeIndex_ = 0;
     nodeMap_.clear();
@@ -182,6 +233,9 @@ bool DBConnection::connect(const string &hostName, int port, const string &userI
     tryReconnectNums_ = (tryReconnectNums <= 0) ? -1 : tryReconnectNums;
 
     if (ha_) {
+        if (conn_->isConnected()) {
+            closeCurrentConnection();
+        }
 		for (const auto &site : highAvailabilitySites) {
 			Node node(site);
 			if (std::none_of(nodes_.begin(), nodes_.end(),
@@ -207,6 +261,9 @@ bool DBConnection::connect(const string &hostName, int port, const string &userI
                 ++attempt;
                 if (tryReconnectNums_ > 0 && attempt > tryReconnectNums_) {
                     LOG_ERR("Connect failed after", tryReconnectNums_, "reconnect attempts for every node in high availability sites.");
+                    if (!closed_ && !hasCustomAuth) {
+                        failureGuard.preserveReconnectState = true;
+                    }
                     return false;
                 }
                 for (auto &one : nodes_) {
@@ -214,9 +271,11 @@ bool DBConnection::connect(const string &hostName, int port, const string &userI
 						connectedNode = one;
 						break;
 					}
+					if (closed_) break;
 					Thread::sleep(100);
                 }
 			}
+			if (closed_) break;
 			try {
 				table = conn_->run("rpc(getControllerAlias(), getClusterPerf)");
                 break;
@@ -242,6 +301,9 @@ bool DBConnection::connect(const string &hostName, int port, const string &userI
                 switchDataNode("", 0);
             }
 		}
+        if (closed_ || table.isNull()) {
+            return false;
+        }
         if(table->getForm() != DF_TABLE){
             throw IOException("Run getClusterPerf() failed.");
         }
@@ -332,7 +394,7 @@ bool DBConnection::connect(const string &hostName, int port, const string &userI
 		}
 
         if (!pMinNode->isEqual(connectedNode)) {
-			conn_->close();
+			closeCurrentConnection();
 			switchDataNode(pMinNode->hostName, pMinNode->port);
 			goto success;
 		}
@@ -342,8 +404,14 @@ bool DBConnection::connect(const string &hostName, int port, const string &userI
             try {
                 switchDataNode(hostName, port);
             }
+            catch (const AuthenticationException &) {
+                throw;
+            }
             catch (std::exception &e) {
                 LOG_ERR(e.what());
+                if (!closed_ && !hasCustomAuth && !conn_->isConnected()) {
+                    failureGuard.preserveReconnectState = true;
+                }
                 return false;
             }
 		}
@@ -353,6 +421,9 @@ bool DBConnection::connect(const string &hostName, int port, const string &userI
 		}
     }
 success:
+    if (closed_ || !conn_->isConnected()) {
+        return false;
+    }
 	if (!nodes_.empty()) {
 		Guid uuid(true);
 		conn_->setClientId(uuid.getString());
@@ -360,6 +431,7 @@ success:
 	if (!initialScript_.empty()) {
 		run(initialScript_);
 	}
+    failureGuard.succeeded = true;
 	return true;
 }
 
@@ -375,12 +447,25 @@ bool DBConnection::connected() {
 
 bool DBConnection::connectNode(string hostName, int port) {
     LOG_DEBUG("Attempting to connect to", hostName, ":", port);
+    struct ConnectingGuard {
+        std::atomic<bool> &flag;
+        explicit ConnectingGuard(std::atomic<bool> &f) : flag(f) {
+            flag.store(true);
+        }
+        ~ConnectingGuard() {
+            flag.store(false);
+        }
+    } connectingGuard(connectingInProgress_);
     // int attempt = 0;
     while (closed_ == false) {
         try {
+            uint64_t connectGen = 0;
+            if (!prepareConnectAttempt(connectGen)) {
+                return false;
+            }
             bool online =
                 conn_->connect(hostName, port, uid_, pwd_, enableSSL_, asynTask_, compress_, parser_,
-                               netTimeout_, timeout_);
+                               netTimeout_, timeout_, connectGen);
             if (!online) {
                 LOG_ERR("Connect to", hostName, ":", port, "failed.");
                 return false;
@@ -401,7 +486,28 @@ bool DBConnection::connectNode(string hostName, int port) {
                 LOG_INFO("Initialization checks are available in the latest server version. You may upgrade to enable this feature.");
                 inited = true;
             }
-            return inited;
+            if (!inited) {
+                closeCurrentConnection();
+                return false;
+            }
+            if (authState_ && authState_->mode != AuthMode::PASSWORD) {
+                struct AuthenticatingGuard {
+                    std::atomic<bool> &flag;
+                    explicit AuthenticatingGuard(std::atomic<bool> &f) : flag(f) {
+                        flag.store(true);
+                    }
+                    ~AuthenticatingGuard() {
+                        flag.store(false);
+                    }
+                } authGuard(authenticating_);
+                std::chrono::milliseconds waitTimeout(timeout_ > 0 ? timeout_ : netTimeout_);
+                authenticateSession(*conn_, *authState_, waitTimeout);
+            }
+            if (closed_) {
+                closeCurrentConnection();
+                return false;
+            }
+            return true;
         }
         catch (TagResponse &e) {
             if (connected()) {
@@ -492,6 +598,7 @@ void DBConnection::switchDataNode(const string &host, int port, bool reconnect) 
             }
         }
         if (connected) break;
+        if (closed_) break;
         Thread::sleep(1000);
         ++attempt;
     }
@@ -506,7 +613,11 @@ void DBConnection::switchDataNode(const string &host, int port, bool reconnect) 
 }
 
 void DBConnection::login(const string& userId, const string& password, bool enableEncryption) {
+    if (authenticating_.load()) {
+        throw AuthenticationException("Cannot invoke login() on the same connection while authentication is in progress.");
+    }
     conn_->login(userId, password, enableEncryption);
+    authState_.reset();
     uid_ = userId;
     pwd_ = password;
 }
@@ -596,6 +707,9 @@ long DBConnection::nextSeqNo() {
 
 ConstantSP DBConnection::run(const string& script, int priority, int parallelism, int fetchSize, bool clearMemory,
                              REQUEST_COMPRESSION compression) {
+    if (authenticating_.load()) {
+        throw AuthenticationException("Cannot invoke operations on the same connection while authentication is in progress.");
+    }
     if (nodes_.empty()==false) {
 		long seqNo = nextSeqNo();
         ChunkResolutionRetry resolutionRetry;
@@ -665,6 +779,9 @@ py::object DBConnection::runPy(
     const converter::ArrayVectorToColumns &arrayVectorToColumns,
     REQUEST_COMPRESSION compression
 ) {
+    if (authenticating_.load()) {
+        throw AuthenticationException("Cannot invoke operations on the same connection while authentication is in progress.");
+    }
     if (nodes_.empty() == false) {
 		long seqNo = nextSeqNo();
         ChunkResolutionRetry resolutionRetry;
@@ -675,43 +792,58 @@ py::object DBConnection::runPy(
                     resolutionRetry.logSucceeded(conn_.get());
                 return result;
             } catch (TagResponse &e) {
-                py::gil_scoped_release release;
-                if (extractRefId(e.what()) == "S04009") {
-                    throw;
-                }
-                if (e.getTagType() == TagType::TT_ChunkResolutionException) {
-                    if (resolutionRetry.rounds() == 0)
-                        resolutionRetry.logStarted(conn_.get(), e.rawMsg());
-                    if (!resolutionRetry.wait(closed_)) {
-                        resolutionRetry.logStopped(conn_.get(),
-                                                   closed_ ? "connection closed" : "recovery window reached", e.rawMsg());
+                bool ignore = false;
+                bool chunkContinue = false;
+                {
+                    ConditionalGilRelease release;
+                    if (extractRefId(e.what()) == "S04009") {
                         throw;
                     }
-                    resolutionRetry.addRound();
-                    if (seqNo > 0) seqNo = -seqNo;
+                    if (e.getTagType() == TagType::TT_ChunkResolutionException) {
+                        if (resolutionRetry.rounds() == 0)
+                            resolutionRetry.logStarted(conn_.get(), e.rawMsg());
+                        if (!resolutionRetry.wait(closed_)) {
+                            resolutionRetry.logStopped(conn_.get(),
+                                                       closed_ ? "connection closed" : "recovery window reached", e.rawMsg());
+                            throw;
+                        }
+                        resolutionRetry.addRound();
+                        if (seqNo > 0) seqNo = -seqNo;
+                        chunkContinue = true;
+                    } else {
+                        std::string host;
+                        int port = 0;
+                        if (connected()) {
+                            ExceptionType type = parseException(e, host, port);
+                            if (type == ET_IGNORE) {
+                                ignore = true;
+                            } else if (type == ET_UNKNOW) {
+                                throw;
+                            }
+                        } else {
+                            parseException(e, host, port);
+                        }
+                        if (!ignore) {
+                            if (seqNo > 0)
+                                seqNo = -seqNo;
+                            if (!ha_) {
+                                switchDataNode(nodes_.back().hostName, nodes_.back().port, true);
+                            } else {
+                                switchDataNode(host, port, true);
+                            }
+                        }
+                    }
+                }
+                if (chunkContinue) {
                     continue;
                 }
-                std::string host;
-                int port = 0;
-                if (connected()) {
-                    ExceptionType type = parseException(e, host, port);
-                    if (type == ET_IGNORE)
-                        return py::none();
-                    else if (type == ET_UNKNOW)
-                        throw;
-                }
-                else {
-                    parseException(e, host, port);
-                }
-				if (seqNo > 0)
-					seqNo = -seqNo;
-                if (!ha_) {
-                    switchDataNode(nodes_.back().hostName, nodes_.back().port, true);
-                }
-                else {
-                    switchDataNode(host, port, true);
+                if (ignore) {
+                    if (!isPythonAlive()) return py::object();
+                    py::gil_scoped_acquire pgil;
+                    return py::none();
                 }
             } catch (IOException &e) {
+                ConditionalGilRelease release;
                 if (connected()) throw;
 				if (seqNo > 0)
 					seqNo = -seqNo;
@@ -731,6 +863,9 @@ py::object DBConnection::runPy(
 
 ConstantSP DBConnection::run(const string& funcName, vector<dolphindb::ConstantSP>& args, int priority, int parallelism, int fetchSize, bool clearMemory,
                              REQUEST_COMPRESSION compression) {
+    if (authenticating_.load()) {
+        throw AuthenticationException("Cannot invoke operations on the same connection while authentication is in progress.");
+    }
     if (nodes_.empty() == false) {
 		long seqNo = nextSeqNo();
         ChunkResolutionRetry resolutionRetry;
@@ -801,6 +936,9 @@ py::object DBConnection::runPy(
     const converter::ArrayVectorToColumns &arrayVectorToColumns,
     REQUEST_COMPRESSION compression
 ) {
+    if (authenticating_.load()) {
+        throw AuthenticationException("Cannot invoke operations on the same connection while authentication is in progress.");
+    }
     if (nodes_.empty() == false) {
 		long seqNo = nextSeqNo();
         ChunkResolutionRetry resolutionRetry;
@@ -811,42 +949,58 @@ py::object DBConnection::runPy(
                     resolutionRetry.logSucceeded(conn_.get());
                 return result;
             } catch (TagResponse &e) {
-                py::gil_scoped_release release;
-                if (extractRefId(e.what()) == "S04009") {
-                    throw;
-                }
-                if (e.getTagType() == TagType::TT_ChunkResolutionException) {
-                    if (resolutionRetry.rounds() == 0)
-                        resolutionRetry.logStarted(conn_.get(), e.rawMsg());
-                    if (!resolutionRetry.wait(closed_)) {
-                        resolutionRetry.logStopped(conn_.get(),
-                                                   closed_ ? "connection closed" : "recovery window reached", e.rawMsg());
+                bool ignore = false;
+                bool chunkContinue = false;
+                {
+                    ConditionalGilRelease release;
+                    if (extractRefId(e.what()) == "S04009") {
                         throw;
                     }
-                    resolutionRetry.addRound();
-                    if (seqNo > 0) seqNo = -seqNo;
+                    if (e.getTagType() == TagType::TT_ChunkResolutionException) {
+                        if (resolutionRetry.rounds() == 0)
+                            resolutionRetry.logStarted(conn_.get(), e.rawMsg());
+                        if (!resolutionRetry.wait(closed_)) {
+                            resolutionRetry.logStopped(conn_.get(),
+                                                       closed_ ? "connection closed" : "recovery window reached", e.rawMsg());
+                            throw;
+                        }
+                        resolutionRetry.addRound();
+                        if (seqNo > 0) seqNo = -seqNo;
+                        chunkContinue = true;
+                    } else {
+                        std::string host;
+                        int port = 0;
+                        if (connected()) {
+                            ExceptionType type = parseException(e, host, port);
+                            if (type == ET_IGNORE) {
+                                ignore = true;
+                            } else if (type == ET_UNKNOW) {
+                                throw;
+                            }
+                        } else {
+                            parseException(e, host, port);
+                        }
+                        if (!ignore) {
+                            if (seqNo > 0)
+                                seqNo = -seqNo;
+                            if (!ha_) {
+                                switchDataNode(nodes_.back().hostName, nodes_.back().port, true);
+                            } else {
+                                switchDataNode(host, port, true);
+                            }
+                        }
+                    }
+                }
+                if (chunkContinue) {
                     continue;
                 }
-                string host;
-                int port = 0;
-                if (connected()) {
-                    ExceptionType type = parseException(e, host, port);
-                    if (type == ET_IGNORE)
-                        return py::none();
-                    else if (type == ET_UNKNOW)
-                        throw;
-                }else{
-                parseException(e, host, port);
-                }
-				if (seqNo > 0)
-					seqNo = -seqNo;
-                if (!ha_) {
-                    switchDataNode(nodes_.back().hostName, nodes_.back().port, true);
-                }
-                else {
-                    switchDataNode(host, port, true);
+                if (ignore) {
+                    if (!isPythonAlive()) return py::object();
+                    py::gil_scoped_acquire pgil;
+                    return py::none();
                 }
             } catch (IOException &e) {
+                ConditionalGilRelease release;
                 if (connected()) throw;
 				if (seqNo > 0)
 					seqNo = -seqNo;
@@ -871,6 +1025,9 @@ py::object DBConnection::runPy(
     const converter::ArrayVectorToColumns &arrayVectorToColumns,
     REQUEST_COMPRESSION compression
 ) {
+    if (authenticating_.load()) {
+        throw AuthenticationException("Cannot invoke operations on the same connection while authentication is in progress.");
+    }
     if (nodes_.empty() == false) {
 		long seqNo = nextSeqNo();
         ChunkResolutionRetry resolutionRetry;
@@ -882,37 +1039,54 @@ py::object DBConnection::runPy(
                     resolutionRetry.logSucceeded(conn_.get());
                 return result;
             } catch (TagResponse &e) {
-                py::gil_scoped_release release;
-                if (extractRefId(e.what()) == "S04009") {
-                    throw;
-                }
-                if (e.getTagType() == TagType::TT_ChunkResolutionException) {
-                    if (resolutionRetry.rounds() == 0)
-                        resolutionRetry.logStarted(conn_.get(), e.rawMsg());
-                    if (!resolutionRetry.wait(closed_)) {
-                        resolutionRetry.logStopped(conn_.get(),
-                                                   closed_ ? "connection closed" : "recovery window reached", e.rawMsg());
+                bool ignore = false;
+                bool chunkContinue = false;
+                {
+                    ConditionalGilRelease release;
+                    if (extractRefId(e.what()) == "S04009") {
                         throw;
                     }
-                    resolutionRetry.addRound();
-                    if (seqNo > 0) seqNo = -seqNo;
+                    if (e.getTagType() == TagType::TT_ChunkResolutionException) {
+                        if (resolutionRetry.rounds() == 0)
+                            resolutionRetry.logStarted(conn_.get(), e.rawMsg());
+                        if (!resolutionRetry.wait(closed_)) {
+                            resolutionRetry.logStopped(conn_.get(),
+                                                       closed_ ? "connection closed" : "recovery window reached", e.rawMsg());
+                            throw;
+                        }
+                        resolutionRetry.addRound();
+                        if (seqNo > 0) seqNo = -seqNo;
+                        chunkContinue = true;
+                    } else {
+                        string host;
+                        int port = 0;
+                        if (connected()) {
+                            ExceptionType type = parseException(e, host, port);
+                            if (type == ET_IGNORE) {
+                                ignore = true;
+                            } else if (type == ET_UNKNOW) {
+                                throw;
+                            }
+                        } else {
+                            parseException(e, host, port);
+                        }
+                        if (!ignore) {
+                            if (seqNo > 0)
+                                seqNo = -seqNo;
+                            switchDataNode(host, port);
+                        }
+                    }
+                }
+                if (chunkContinue) {
                     continue;
                 }
-                string host;
-                int port = 0;
-                if (connected()) {
-                    ExceptionType type = parseException(e, host, port);
-                    if (type == ET_IGNORE)
-                        return py::none();
-                    else if (type == ET_UNKNOW)
-                        throw;
-                } else {
-                    parseException(e, host, port);
+                if (ignore) {
+                    if (!isPythonAlive()) return py::object();
+                    py::gil_scoped_acquire pgil;
+                    return py::none();
                 }
-				if (seqNo > 0)
-					seqNo = -seqNo;
-                switchDataNode(host, port);
             } catch (IOException &e) {
+                ConditionalGilRelease release;
                 if (connected()) {
                     throw;
                 }
@@ -929,6 +1103,9 @@ py::object DBConnection::runPy(
 }
 
 py::object DBConnection::uploadPy(vector<string>& names, vector<RequestArgument>& objs, REQUEST_FORMAT requestFormat) {
+    if (authenticating_.load()) {
+        throw AuthenticationException("Cannot invoke operations on the same connection while authentication is in progress.");
+    }
     if (nodes_.empty() == false) {
         while (closed_ == false) {
             try {
@@ -937,18 +1114,30 @@ py::object DBConnection::uploadPy(vector<string>& names, vector<RequestArgument>
             catch (TagResponse& e) {
                 string host;
                 int port = 0;
-                if (connected()) {
-                    ExceptionType type = parseException(e, host, port);
-                    if (type == ET_IGNORE)
-                        return py::none();
-                    else if (type == ET_UNKNOW)
-                        throw;
+                bool ignore = false;
+                {
+                    ConditionalGilRelease release;
+                    if (connected()) {
+                        ExceptionType type = parseException(e, host, port);
+                        if (type == ET_IGNORE)
+                            ignore = true;
+                        else if (type == ET_UNKNOW)
+                            throw;
+                    }
+                    else {
+                        parseException(e, host, port);
+                    }
+                    if (!ignore) {
+                        switchDataNode(host, port);
+                    }
                 }
-                else {
-                    parseException(e, host, port);
+                if (ignore) {
+                    if (!isPythonAlive()) return py::object();
+                    py::gil_scoped_acquire pgil;
+                    return py::none();
                 }
-                switchDataNode(host, port);
             } catch (IOException &e) {
+                ConditionalGilRelease release;
                 if (connected()) {
                     throw;
                 }
@@ -958,10 +1147,15 @@ py::object DBConnection::uploadPy(vector<string>& names, vector<RequestArgument>
     } else {
         return conn_->uploadPy(names, objs, requestFormat);
     }
+    if (!isPythonAlive()) return py::object();
+    py::gil_scoped_acquire pgil;
     return py::none();
 }
 
 ConstantSP DBConnection::upload(const string& name, const ConstantSP& obj) {
+    if (authenticating_.load()) {
+        throw AuthenticationException("Cannot invoke operations on the same connection while authentication is in progress.");
+    }
     if (nodes_.empty() == false) {
 		while (closed_ == false) {
 			try {
@@ -1003,6 +1197,9 @@ ConstantSP DBConnection::upload(const string& name, const ConstantSP& obj) {
 }
 
 ConstantSP DBConnection::upload(vector<string>& names, vector<ConstantSP>& objs) {
+    if (authenticating_.load()) {
+        throw AuthenticationException("Cannot invoke operations on the same connection while authentication is in progress.");
+    }
     if (nodes_.empty() == false) {
 		while(closed_ == false){
 			try {
@@ -1063,8 +1260,44 @@ DBConnection::Node::Node(const string &ipport, double loadValue) {
 }
 
 void DBConnection::close() {
+    std::lock_guard<std::mutex> lock(connectMutex_);
 	closed_ = true;
     if (conn_) conn_->close();
+}
+
+void DBConnection::closeCurrentConnection() {
+    std::lock_guard<std::mutex> lock(connectMutex_);
+    if (conn_) conn_->close();
+}
+
+bool DBConnection::prepareConnectAttempt(uint64_t &gen) {
+    std::lock_guard<std::mutex> lock(connectMutex_);
+    if (closed_.load())
+        return false;
+    gen = conn_ ? conn_->closeGeneration() : 0;
+    return true;
+}
+
+void DBConnection::cancelReconnect() {
+    std::lock_guard<std::mutex> lock(connectMutex_);
+    closed_.store(true);
+    if (conn_) {
+        if (connectingInProgress_.load()) {
+            conn_->cancelInFlight();
+        } else {
+            conn_->cancelConnecting();
+        }
+    }
+}
+
+void DBConnection::cancelInFlight() {
+    std::lock_guard<std::mutex> lock(connectMutex_);
+    closed_.store(true);
+    if (conn_) conn_->cancelInFlight();
+}
+
+uint64_t DBConnection::captureConnectGeneration() const {
+    return conn_ ? conn_->closeGeneration() : 0;
 }
 
 const std::string& DBConnection::getInitScript() const {
@@ -1181,10 +1414,12 @@ DBConnectionPool::DBConnectionPool(const string &hostName, int port, int threadN
                                    const string &password, bool loadBalance, bool highAvailability, bool compress,
                                    bool reConnect, PARSER_TYPE parser, PROTOCOL protocol, bool showOutput, int sqlStd,
                                    int tryReconnectNums, bool usePublicName,
-                                   std::chrono::milliseconds netTimeout)
+                                   std::chrono::milliseconds netTimeout,
+                                   std::shared_ptr<AuthState> authState,
+                                   bool enableSSL)
     : pool_(new DBConnectionPoolImpl(hostName, port, threadNum, userId, password, loadBalance, highAvailability,
                                      compress, reConnect, parser, protocol, showOutput, sqlStd, tryReconnectNums,
-                                     usePublicName, netTimeout)) {}
+                                     usePublicName, netTimeout, std::move(authState), enableSSL)) {}
 
 DBConnectionPool::~DBConnectionPool(){}
 
@@ -1238,12 +1473,24 @@ PROTOCOL DBConnectionPool::getProtocol() const {
     return pool_->getProtocol();
 }
 
-void DBConnectionPool::shutDown(){
-    pool_->shutDown();
+void DBConnectionPool::shutDown(bool abortInFlight){
+    pool_->shutDown(abortInFlight);
 }
 
 bool DBConnectionPool::isShutDown(){
     return pool_->isShutDown();
+}
+
+bool DBConnection::hasCustomAuth() const {
+    return authState_ && authState_->mode != AuthMode::PASSWORD;
+}
+
+bool DBConnectionPool::isCurrentWorkerThread() const {
+    return pool_->isCurrentWorkerThread();
+}
+
+bool DBConnectionPool::isInMatchingAuthCallback() const {
+    return pool_->isInMatchingAuthCallback();
 }
 
 int DBConnectionPool::getConnectionCount(){
@@ -1295,14 +1542,14 @@ void PartitionedTableAppender::init(string dbUrl, string tableName, string parti
             appendScript_ = appendFunction;
         }
 
-        pool_->run(task,identity_);
+        int initTaskId = pool_->nextInternalTaskId();
+        pool_->run(task, initTaskId);
 
-        while(!pool_->isFinished(identity_)){
+        while(!pool_->isFinished(initTaskId)){
             Util::sleep(10);
         }
 
-        tableInfo_ = pool_->getData(identity_);
-        identity_ --;
+        tableInfo_ = pool_->getData(initTaskId);
         ConstantSP partColNames = tableInfo_->getMember("partitionColumnName");
         if(partColNames->isNull())
             throw RuntimeException("Can't find specified partition column name.");
@@ -1371,9 +1618,10 @@ int PartitionedTableAppender::append(TableSP table){
         if(chunks[i].empty())
             continue;
         TableSP subTable = table->getSubTable(chunks[i]);
-        tasks.push_back(identity_);
+        int taskId = pool_->nextInternalTaskId();
+        tasks.push_back(taskId);
         vector<ConstantSP> args = {subTable};
-        pool_->run(appendScript_, args, identity_--);
+        pool_->run(appendScript_, args, taskId);
     }
     int affected = 0;
     for(auto& task : tasks){

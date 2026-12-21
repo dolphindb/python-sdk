@@ -12,6 +12,7 @@
 	#include <sys/socket.h>
 	#include <arpa/inet.h>
 	#include <fcntl.h>
+	#include <poll.h>
 	#include <error.h>
 	#include <netinet/tcp.h>
 	#define closesocket(s) ::close(s)
@@ -22,17 +23,24 @@
 	#include <sys/socket.h>
 	#include <arpa/inet.h>
 	#include <fcntl.h>
+	#include <poll.h>
 	#include <mach/error.h>
 	#define closesocket(s) ::close(s)
 #else
 	#undef UNICODE
+	#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+		#undef _WIN32_WINNT
+		#define _WIN32_WINNT 0x0600
+	#endif
 	#include <winsock2.h>
 	#include <windows.h>
 	#include <ws2tcpip.h>
 	#include <mstcpip.h>
 #endif
 #include <string.h>
+#include <errno.h>
 #include <algorithm>
+#include <chrono>
 #include <iostream>
 
 #include "SysIO.h"
@@ -65,6 +73,16 @@ int keepAliveIntervalMs(int netTimeoutMs) {
 
 int keepAliveIntervalSeconds(int netTimeoutMs) {
     return std::max(netTimeoutMs / 1000 / KEEP_ALIVE_CNT, 1);
+}
+
+// A blocking socket timeout can look like WANT_READ/WANT_WRITE to OpenSSL.
+// Retrying it would start a fresh socket timeout on every iteration.
+bool sslSocketTimedOut(int error) {
+#ifdef WINDOWS
+    return error == WSAETIMEDOUT || error == WSAEWOULDBLOCK;
+#else
+    return error == EAGAIN || error == EWOULDBLOCK || error == ETIMEDOUT;
+#endif
 }
 
 }
@@ -131,6 +149,10 @@ IO_ERR Socket::read(char* buffer, size_t length, size_t& actualLength, bool msgP
 	//RecordTime record("Socket.read");
 	if (!enableSSL_) {
 #ifdef WINDOWS
+		if (aborted_.load()) {
+			actualLength = 0;
+			return DISCONNECTED;
+		}
 		actualLength = recv(handle_, buffer, static_cast<int>(length), msgPeek ? MSG_PEEK : 0);
 		RECORD_READ(buffer, actualLength);
 		if (actualLength < 0) {
@@ -143,7 +165,7 @@ IO_ERR Socket::read(char* buffer, size_t length, size_t& actualLength, bool msgP
 		else {
 			actualLength = 0;
 			int error = WSAGetLastError();
-			if (error == WSAENOTCONN || error == WSAESHUTDOWN || error == WSAENETRESET)
+			if (aborted_.load() || error == WSAENOTCONN || error == WSAESHUTDOWN || error == WSAENETRESET || error == WSA_OPERATION_ABORTED)
 				return DISCONNECTED;
 			else if (error == WSAEWOULDBLOCK)
 				return NODATA;
@@ -152,16 +174,24 @@ IO_ERR Socket::read(char* buffer, size_t length, size_t& actualLength, bool msgP
 		}
 #else //Linux
 readdata:
+		if (aborted_.load()) {
+			actualLength = 0;
+			return DISCONNECTED;
+		}
 		actualLength = recv(handle_, (void*)buffer, length, (blocking_ ? 0 : MSG_DONTWAIT) | (msgPeek ? MSG_PEEK : 0));
 		RECORD_READ(buffer, actualLength);
 		if (actualLength < 0) {
 			LOG_ERR("socket read error", actualLength);
 		}
-		if (actualLength == (size_t)SOCKET_ERROR && errno == EINTR) goto readdata;
+		if (actualLength == (size_t)SOCKET_ERROR && errno == EINTR && !aborted_.load()) goto readdata;
 		if (actualLength == 0)
 			return DISCONNECTED;
 		else if (actualLength != (size_t)SOCKET_ERROR)
 			return OK;
+		else if (aborted_.load()) {
+			actualLength = 0;
+			return DISCONNECTED;
+		}
 		else if (errno == EAGAIN || errno == EWOULDBLOCK)
 			return NODATA;
 		else {
@@ -171,17 +201,31 @@ readdata:
 #endif// end of enableSSL_=false
 	} else {
 readdata2:
-        actualLength = SSL_read(ssl_, buffer, length);
-		RECORD_READ(buffer, actualLength);
-		if (actualLength < 0) {
-			LOG_ERR("socket read error", actualLength);
-		}
-        if(actualLength <= 0){
-        int err = SSL_get_error(ssl_, actualLength);
-        if(err == SSL_ERROR_WANT_READ) goto readdata2;
+        if (aborted_.load()) {
+            actualLength = 0;
+            return DISCONNECTED;
+        }
+        ERR_clear_error();
+        int ret = SSL_read(ssl_, buffer, static_cast<int>(length));
+        if(ret <= 0){
+            const int socketError = getErrorCode();
+            int err = SSL_get_error(ssl_, ret);
+            actualLength = 0;
+            if (aborted_.load() || err == SSL_ERROR_ZERO_RETURN) {
+                return DISCONNECTED;
+            }
+            if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                if (!blocking_ || sslSocketTimedOut(socketError))
+                    return NODATA;
+                goto readdata2;
+            }
+            if (err == SSL_ERROR_SYSCALL && sslSocketTimedOut(socketError))
+                return NODATA;
             LOG_ERR("Socket(SSL)::read err =" + std::to_string(err));
             return OTHERERR;
         }
+        RECORD_READ(buffer, ret);
+        actualLength = static_cast<size_t>(ret);
         return OK;
     }
 }
@@ -190,6 +234,10 @@ IO_ERR Socket::write(const char* buffer, size_t length, size_t& actualLength){
 	//RecordTime record("Socket.write");
 	if(!enableSSL_){
 #ifdef WINDOWS
+		if(aborted_.load()){
+			actualLength=0;
+			return DISCONNECTED;
+		}
 		actualLength=send(handle_, buffer, static_cast<int>(length), 0);
 		RECORD_WRITE(buffer, actualLength);
 		if(actualLength != (size_t)SOCKET_ERROR)
@@ -198,7 +246,7 @@ IO_ERR Socket::write(const char* buffer, size_t length, size_t& actualLength){
 			actualLength=0;
 			int error=WSAGetLastError();
 			LOG_ERR("socket write error", error);
-			if(error==WSAENOTCONN || error==WSAESHUTDOWN || error==WSAENETRESET)
+			if(aborted_.load() || error==WSAENOTCONN || error==WSAESHUTDOWN || error==WSAENETRESET || error==WSA_OPERATION_ABORTED)
 				return DISCONNECTED;
 			else if(error==WSAEWOULDBLOCK || error==WSAENOBUFS)
 				return NOSPACE;
@@ -209,16 +257,22 @@ IO_ERR Socket::write(const char* buffer, size_t length, size_t& actualLength){
 		}
 #else
 		senddata:
+		if(aborted_.load()){
+			actualLength=0;
+			return DISCONNECTED;
+		}
 		actualLength=send(handle_, (const void*)buffer, length,blocking_ ? MSG_NOSIGNAL: MSG_DONTWAIT|MSG_NOSIGNAL);
 		RECORD_WRITE(buffer, actualLength);
-		if(actualLength == (size_t)SOCKET_ERROR && errno == EINTR) goto senddata;
+		if(actualLength == (size_t)SOCKET_ERROR && errno == EINTR && !aborted_.load()) goto senddata;
 
 		if(actualLength != (size_t)SOCKET_ERROR)
 			return OK;
 		else{
 			LOG_ERR("socket write error", errno);
 			actualLength=0;
-			if(errno==EAGAIN || errno==EWOULDBLOCK)
+			if(aborted_.load())
+				return DISCONNECTED;
+			else if(errno==EAGAIN || errno==EWOULDBLOCK)
 				return NOSPACE;
 			else if(errno==ECONNRESET || errno==EPIPE || errno==EBADF || errno==ENOTCONN)
 				return DISCONNECTED;
@@ -231,15 +285,32 @@ IO_ERR Socket::write(const char* buffer, size_t length, size_t& actualLength){
 	}
 	else {
 		senddata2:
-		actualLength = SSL_write(ssl_, (const void*)buffer, length);
-		RECORD_WRITE(buffer, actualLength);
-		if (actualLength <= 0) {
-			int err = SSL_get_error(ssl_, actualLength);
-			if (err == SSL_ERROR_WANT_WRITE) goto senddata2;
+		if (aborted_.load()) {
+			actualLength = 0;
+			return DISCONNECTED;
+		}
+		ERR_clear_error();
+		int ret = SSL_write(ssl_, (const void*)buffer, static_cast<int>(length));
+		if (ret <= 0) {
+			const int socketError = getErrorCode();
+			int err = SSL_get_error(ssl_, ret);
+			actualLength = 0;
+			if (aborted_.load() || err == SSL_ERROR_ZERO_RETURN) {
+				return DISCONNECTED;
+			}
+			if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+				if (!blocking_ || sslSocketTimedOut(socketError))
+					return NOSPACE;
+				goto senddata2;
+			}
+			if (err == SSL_ERROR_SYSCALL && sslSocketTimedOut(socketError))
+				return NOSPACE;
 			LOG_ERR("socket write error", err);
 			LOG_ERR("Socket(SSL)::write err =" + std::to_string(err));
 			return OTHERERR;
 		}
+		RECORD_WRITE(buffer, ret);
+		actualLength = static_cast<size_t>(ret);
 		return OK;
 	}
 }
@@ -293,65 +364,99 @@ int Socket::timedConnect(const struct sockaddr *addr, socket_len_t addrlen, int 
     if (restoreBlocking && !setNonBlocking())
         return getErrorCode();
 
-    int ret = ::connect(handle_, addr, static_cast<int>(addrlen));
-    if (ret == 0) {
+    auto restoreAndReturn = [&](int code) {
         if (restoreBlocking)
             setBlocking();
-        return 0;
-    }
-
+        return code;
+    };
+    auto abortedError = []() {
 #ifdef WINDOWS
-    int err = WSAGetLastError();
-    if (err != WSAEWOULDBLOCK) {
-        if (restoreBlocking)
-            setBlocking();
-        return err;
-    }
+        return WSAECONNABORTED;
 #else
-    int err = errno;
-    if (err != EINPROGRESS) {
-        if (restoreBlocking)
-            setBlocking();
-        return err;
-    }
+        return ECONNABORTED;
 #endif
-
-    fd_set wset;
-    FD_ZERO(&wset);
-    FD_SET(handle_, &wset);
-#ifdef WINDOWS
-    fd_set eset;
-    FD_ZERO(&eset);
-    FD_SET(handle_, &eset);
-#endif
-    struct timeval tv;
-    tv.tv_sec = timeoutMs / 1000;
-    tv.tv_usec = (timeoutMs % 1000) * 1000;
-    do {
-#ifdef WINDOWS
-        ret = select(0, nullptr, &wset, &eset, &tv);
-#else
-        ret = select(handle_ + 1, nullptr, &wset, nullptr, &tv);
-#endif
-    }
-#ifndef WINDOWS
-    while (ret < 0 && errno == EINTR);
-#else
-    while (false);
-#endif
-
-    if (restoreBlocking)
-        setBlocking();
-
-    if (ret == 0) {
+    };
+    auto timeoutError = []() {
 #ifdef WINDOWS
         return WSAETIMEDOUT;
 #else
         return ETIMEDOUT;
 #endif
+    };
+
+    if (aborted_.load())
+        return restoreAndReturn(abortedError());
+
+    int ret = ::connect(handle_, addr, static_cast<int>(addrlen));
+    if (ret == 0)
+        return restoreAndReturn(0);
+
+#ifdef WINDOWS
+    int err = WSAGetLastError();
+    if (err != WSAEWOULDBLOCK)
+        return restoreAndReturn(err);
+#else
+    int err = errno;
+    if (err != EINPROGRESS)
+        return restoreAndReturn(err);
+#endif
+
+    const bool hasTimeout = timeoutMs > 0;
+    const int stepMs = 100;
+    const auto start = std::chrono::steady_clock::now();
+    int remainingMs = timeoutMs;
+    while (true) {
+        if (aborted_.load())
+            return restoreAndReturn(abortedError());
+        if (hasTimeout && remainingMs <= 0)
+            return restoreAndReturn(timeoutError());
+
+        const int waitMs = hasTimeout ? std::min(remainingMs, stepMs) : stepMs;
+#ifdef WINDOWS
+        fd_set wset;
+        FD_ZERO(&wset);
+        FD_SET(handle_, &wset);
+        fd_set eset;
+        FD_ZERO(&eset);
+        FD_SET(handle_, &eset);
+        struct timeval tv;
+        tv.tv_sec = waitMs / 1000;
+        tv.tv_usec = (waitMs % 1000) * 1000;
+        ret = select(0, nullptr, &wset, &eset, &tv);
+#else
+        struct pollfd pfd;
+        pfd.fd = handle_;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        ret = ::poll(&pfd, 1, waitMs);
+#endif
+        if (ret < 0) {
+#ifndef WINDOWS
+            if (errno == EINTR) {
+                if (hasTimeout) {
+                    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start).count();
+                    remainingMs = elapsed >= timeoutMs ? 0 : timeoutMs - static_cast<int>(elapsed);
+                }
+                continue;
+            }
+#endif
+            return restoreAndReturn(getErrorCode());
+        }
+        if (ret > 0)
+            break;
+
+        if (hasTimeout) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            remainingMs = elapsed >= timeoutMs ? 0 : timeoutMs - static_cast<int>(elapsed);
+        }
     }
-    if (ret < 0)
-        return getErrorCode();
+
+    if (aborted_.load())
+        return restoreAndReturn(abortedError());
+    if (restoreBlocking)
+        setBlocking();
 
     int socketError = 0;
 #ifdef WINDOWS
@@ -380,8 +485,23 @@ IO_ERR Socket::connect(){
 
 	// loop through all the results and connect to the first we can
 	for(p = servinfo; p != NULL; p = p->ai_next) {
-		if ((handle_ = socket(p->ai_family, p->ai_socktype,	p->ai_protocol)) == (SOCKET)SOCKET_ERROR)
+		SOCKET fd = socket(p->ai_family, p->ai_socktype,	p->ai_protocol);
+		if (fd == (SOCKET)SOCKET_ERROR)
 			continue;
+		bool aborted = false;
+		{
+			std::lock_guard<std::mutex> lock(handleMutex_);
+			if (aborted_.load()) {
+				closesocket(fd);
+				aborted = true;
+			} else {
+				handle_ = fd;
+			}
+		}
+		if (aborted) {
+			freeaddrinfo(servinfo);
+			return DISCONNECTED;
+		}
 		if(!blocking_ && !setNonBlocking()){
 			freeaddrinfo(servinfo);
 			return OTHERERR;
@@ -451,7 +571,14 @@ IO_ERR Socket::connect(){
         if (timeout_ > 0)
 			setRecvTimeout(timeout_);
 		int connectError = 0;
-        if (blocking_ && effectiveNetTimeout > 0) {
+        if (aborted_.load()) {
+#ifdef WINDOWS
+            connectError = WSAECONNABORTED;
+#else
+            connectError = ECONNABORTED;
+#endif
+        }
+        else if (blocking_) {
             connectError = timedConnect(p->ai_addr, static_cast<socket_len_t>(p->ai_addrlen), effectiveNetTimeout);
         }
         else if(::connect(handle_, p->ai_addr, static_cast<int>(p->ai_addrlen)) == SOCKET_ERROR) {
@@ -472,9 +599,17 @@ IO_ERR Socket::connect(){
 		}
 
         if(connectError != 0) {
-			LOG_ERR("Failed to connect to host = " + host_ + " port = " + portStr + " with error code " + std::to_string(connectError));
-			closesocket(handle_);
-			handle_=INVALID_SOCKET;
+			if (!aborted_.load()) {
+				LOG_ERR("Failed to connect to host = " + host_ + " port = " + portStr + " with error code " + std::to_string(connectError));
+			}
+			{
+				std::lock_guard<std::mutex> lock(handleMutex_);
+				closesocket(handle_);
+				handle_ = INVALID_SOCKET;
+			}
+			if (aborted_.load()) {
+				break;
+			}
 			continue;
 		}
 		break;
@@ -482,40 +617,62 @@ IO_ERR Socket::connect(){
 	freeaddrinfo(servinfo);
 	if(handle_==INVALID_SOCKET)
 		return DISCONNECTED;
+	if(aborted_.load())
+		return DISCONNECTED;
 
 	if(!enableSSL_)
 		return OK;
-	else if(sslConnect() != OK)
+	if(sslConnect() != OK)
 		return DISCONNECTED;
 	else
 		return OK;
 }
 
+void Socket::abort() {
+	std::lock_guard<std::mutex> lock(handleMutex_);
+	aborted_.store(true);
+	if (handle_ != INVALID_SOCKET) {
+#ifdef WINDOWS
+		::shutdown(handle_, SD_BOTH);
+		::CancelIoEx(reinterpret_cast<HANDLE>(handle_), nullptr);
+#else
+		::shutdown(handle_, SHUT_RDWR);
+#endif
+	}
+}
+
 IO_ERR Socket::close(){
 	if(ssl_ != nullptr) {
-		//shutdown until it done.
-		while (SSL_shutdown(ssl_) == 0) {
-			Util::sleep(10);
+		if (!aborted_.load()) {
+			//shutdown until it done.
+			while (!aborted_.load() && SSL_shutdown(ssl_) == 0) {
+				Util::sleep(10);
+			}
 		}
 		SSL_free(ssl_);
 		ssl_ = nullptr;
 	}
-	if(handle_!= INVALID_SOCKET){
-#if defined LINUX
-		shutdown(handle_, SHUT_RDWR);
+	SOCKET oldHandle = INVALID_SOCKET;
+	{
+		std::lock_guard<std::mutex> lock(handleMutex_);
+		oldHandle = handle_;
+		handle_ = INVALID_SOCKET;
+	}
+	IO_ERR ret = OK;
+	if(oldHandle != INVALID_SOCKET){
+#ifndef WINDOWS
+		::shutdown(oldHandle, SHUT_RDWR);
 #endif
-		if(closesocket(handle_) != 0){
+		if(closesocket(oldHandle) != 0){
 			LOG_ERR("Failed to close the socket handle with error code " + std::to_string(getErrorCode()));
-			handle_=INVALID_SOCKET;
-			return OTHERERR;
+			ret = OTHERERR;
 		}
-		handle_=INVALID_SOCKET;
 	}
 	if (ctx_ != nullptr) {
 		SSL_CTX_free(ctx_);
 		ctx_ = nullptr;
 	}
-	return OK;
+	return ret;
 }
 
 Socket* Socket::accept(){
@@ -722,10 +879,16 @@ bool Socket::sslInit() {
 
 IO_ERR Socket::sslConnect() {
     enableSSL_ = true;
+    if (aborted_.load()) {
+        return DISCONNECTED;
+    }
     if (!sslInit()) {
         return OTHERERR;
     }
-    if (SSL_connect(ssl_) == -1) {
+    if (SSL_connect(ssl_) != 1) {
+        if (aborted_.load()) {
+            return DISCONNECTED;
+        }
         if (!blocking_) {
             //TODO: solve error
         }

@@ -41,9 +41,12 @@ class StreamDeserializer(object):
             conn = session
         if not isinstance(conn, DBConnection) and conn is not None:
             raise TypeError("conn should be a DBConnection object.")
-        self.cpp = ddbcpp.streamDeserializer(
-            sym2table, conn.cpp if conn else None
-        )
+        if conn is not None:
+            with conn._mutex:
+                conn._check_in_block()
+                self.cpp = ddbcpp.streamDeserializer(sym2table, conn.cpp)
+        else:
+            self.cpp = ddbcpp.streamDeserializer(sym2table, None)
 
 
 SubscribeState = ddbcpp.SubscribeState

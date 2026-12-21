@@ -37,17 +37,21 @@ def wait_for_rows(df, count, timeout=90, interval=0.5):
 
 
 class ResubscribeRecorder(Sink):
-    def __init__(self, keyword="Failed to resubscribe"):
+    def __init__(self, keyword="Failed to resubscribe", table_name=None):
         self.name_ = f"apy2063_resubscribe_recorder_{id(self)}"
         super().__init__(self.name_)
         self._keyword = keyword
+        self._table_name = table_name
         self._times = []
         self._lock = threading.Lock()
 
     def handle(self, msg):
-        if self._keyword in msg.log:
-            with self._lock:
-                self._times.append(time.monotonic())
+        if self._keyword not in msg.log:
+            return
+        if self._table_name is not None and self._table_name not in msg.log:
+            return
+        with self._lock:
+            self._times.append(time.monotonic())
 
     def times(self):
         with self._lock:
@@ -1797,6 +1801,8 @@ class TestSubscribe:
     def test_subscribe_resubscribeInterval_table_not_exist(self):
         table_name = "non_existent_table_2063"
         action_name = "test_2063_resub"
+        interval_ms = 3000
+        observe_seconds = 15
 
         script = f"""
 import json, time
@@ -1817,9 +1823,9 @@ s.enableStreaming()
 s.subscribe(
     host='{HOST}', port={PORT}, handler=lambda msg: None,
     tableName='{table_name}', actionName='{action_name}',
-    offset=0, resub=True, resubscribeInterval=3000,
+    offset=0, resub=True, resubscribeInterval={interval_ms},
 )
-time.sleep(9)
+time.sleep({observe_seconds})
 try:
     s.unsubscribe('{HOST}', {PORT}, '{table_name}', '{action_name}')
 except Exception:
@@ -1847,13 +1853,14 @@ print(json.dumps(records))
                 f"无法解析子进程输出为 JSON: {lines[-1]!r}，stderr: {result.stderr}"
             )
 
-        assert len(timestamps) <= 4, (
-            f"9s 内 Failed to resubscribe 出现 {len(timestamps)} 次，"
-            f"远超预期（<=4），resubscribeInterval=3000 未生效。"
+        max_expected = observe_seconds * 1000 // interval_ms + 3
+        assert len(timestamps) <= max_expected, (
+            f"{observe_seconds}s 内 Failed to resubscribe 出现 {len(timestamps)} 次，"
+            f"远超预期（<={max_expected}），resubscribeInterval={interval_ms} 未生效。"
         )
 
         assert len(timestamps) >= 2, (
-            f"9s 内仅 {len(timestamps)} 次记录，不足以判断间隔。"
+            f"{observe_seconds}s 内仅 {len(timestamps)} 次记录，不足以判断间隔。"
         )
 
         intervals_ms = [
@@ -1861,8 +1868,8 @@ print(json.dumps(records))
             for i in range(len(timestamps) - 1)
         ]
         min_interval = min(intervals_ms)
-        assert min_interval >= 3000, (
-            f"最小相邻重试间隔 {min_interval:.0f}ms，小于 resubscribeInterval=3000ms。"
+        assert min_interval >= interval_ms, (
+            f"最小相邻重试间隔 {min_interval:.0f}ms，小于 resubscribeInterval={interval_ms}ms。"
             f"完整间隔(ms): {[round(x, 1) for x in intervals_ms]}"
         )
 
@@ -1888,7 +1895,7 @@ print(json.dumps(records))
             finally:
                 node_conn.close()
 
-        recorder = ResubscribeRecorder()
+        recorder = ResubscribeRecorder(table_name=table_name)
         ddb.logger.default_logger.add_sink(recorder)
 
         sub_conn = ddb.Session(primary[0], primary[1], USER_CLUSTER, PASSWD_CLUSTER)
@@ -2022,7 +2029,7 @@ print(json.dumps(records))
             conn.close()
 
     def test_subscribe_admin_getStreamingStat_pubTables(self):
-        table = "Trades"
+        table = "Trades_admin_pubTables"
         action = "test_subscribe_admin_getStreamingStat_pubTables"
         admin_conn = ddb.Session(HOST, PORT, USER, PASSWD)
         sub_conn = ddb.Session(HOST, PORT, USER, PASSWD)
@@ -2030,8 +2037,8 @@ print(json.dumps(records))
             _require_auth_user(admin_conn)
             admin_conn.run(
                 "st1 = streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE])\n"
-                "share(st1, `Trades)\n"
-                "setStreamTableFilterColumn(objByName(`Trades), `tag)"
+                f"share(st1, `{table})\n"
+                f"setStreamTableFilterColumn(objByName(`{table}), `tag)"
             )
             filter1 = admin_conn.run("1..100000")
             sub_conn.enableStreaming()
@@ -2046,12 +2053,12 @@ print(json.dumps(records))
 
             sub_conn.unsubscribe(HOST, PORT, table, action)
         finally:
-            admin_conn.run('try{dropStreamTable(`Trades)}catch(ex){}')
+            admin_conn.run(f'try{{dropStreamTable(`{table})}}catch(ex){{}}')
             sub_conn.close()
             admin_conn.close()
 
     def test_subscribe_other_user_getStreamingStat_pubTables(self):
-        table = "Trades"
+        table = "Trades_other_user_pubTables"
         action = "test_subscribe_other_user_getStreamingStat_pubTables"
         user = "test1"
         password = "123456"
@@ -2061,8 +2068,8 @@ print(json.dumps(records))
             _require_auth_user(admin_conn)
             admin_conn.run(
                 "st1 = streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE])\n"
-                "share(st1, `Trades)\n"
-                "setStreamTableFilterColumn(objByName(`Trades), `tag)"
+                f"share(st1, `{table})\n"
+                f"setStreamTableFilterColumn(objByName(`{table}), `tag)"
             )
             if admin_conn.run('getUserList().find("%s")' % user) == -1:
                 admin_conn.run('createUser("%s", "%s")' % (user, password))
@@ -2081,13 +2088,13 @@ print(json.dumps(records))
 
             sub_conn.unsubscribe(HOST, PORT, table, action)
         finally:
-            admin_conn.run('try{dropStreamTable(`Trades)}catch(ex){}')
+            admin_conn.run(f'try{{dropStreamTable(`{table})}}catch(ex){{}}')
             if sub_conn is not None:
                 sub_conn.close()
             admin_conn.close()
 
     def test_subscribe_user_authMode_scram_getStreamingStat_pubTables(self):
-        table = "Trades"
+        table = "Trades_scram_pubTables"
         action = "test_subscribe_user_authMode_scram_getStreamingStat_pubTables"
         user = "scramUser"
         password = "123456"
@@ -2100,8 +2107,8 @@ print(json.dumps(records))
 
             admin_conn.run(
                 "st1 = streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE])\n"
-                "share(st1, `Trades)\n"
-                "setStreamTableFilterColumn(objByName(`Trades), `tag)"
+                f"share(st1, `{table})\n"
+                f"setStreamTableFilterColumn(objByName(`{table}), `tag)"
             )
             filter1 = admin_conn.run("1..100000")
             sub_conn = ddb.Session(HOST, PORT, user, password)
@@ -2117,13 +2124,13 @@ print(json.dumps(records))
 
             sub_conn.unsubscribe(HOST, PORT, table, action)
         finally:
-            admin_conn.run('try{dropStreamTable(`Trades)}catch(ex){}')
+            admin_conn.run(f'try{{dropStreamTable(`{table})}}catch(ex){{}}')
             if sub_conn is not None:
                 sub_conn.close()
             admin_conn.close()
 
     def test_subscribe_many_user_getStreamingStat_pubTables(self):
-        table = "Trades"
+        table = "Trades_many_user_pubTables"
         actions = [
             "test_subscribe_other_user_pubTables1",
             "test_subscribe_other_user_pubTables2",
@@ -2137,8 +2144,8 @@ print(json.dumps(records))
             _require_auth_user(admin_conn)
             admin_conn.run(
                 "st1 = streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE])\n"
-                "share(st1, `Trades)\n"
-                "setStreamTableFilterColumn(objByName(`Trades), `tag)"
+                f"share(st1, `{table})\n"
+                f"setStreamTableFilterColumn(objByName(`{table}), `tag)"
             )
             for u in users:
                 if admin_conn.run('getUserList().find("%s")' % u) == -1:
@@ -2162,7 +2169,7 @@ print(json.dumps(records))
             for c, a in sub_conns:
                 c.unsubscribe(HOST, PORT, table, a)
         finally:
-            admin_conn.run('try{dropStreamTable(`Trades)}catch(ex){}')
+            admin_conn.run(f'try{{dropStreamTable(`{table})}}catch(ex){{}}')
             for c, _ in sub_conns:
                 c.close()
             admin_conn.close()

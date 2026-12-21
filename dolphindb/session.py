@@ -7,6 +7,7 @@ from ._hints import (
     Callable, Dict, List, Literal, Optional, Union, ParserType, SqlStd
 )
 from ._core import DolphinDBRuntime
+from .auth import BaseAuth, _validate_auth
 from .database import Database
 from .settings import (
     PROTOCOL_DDB,
@@ -63,6 +64,7 @@ class Session(DBConnection):
         show_output : whether to display the output of print statements in the script after execution. Defaults to True.
         sqlStd: an enum specifying the syntax to parse input SQL scripts. Three parsing syntaxes are supported: DolphinDB (default), Oracle, and MySQL.
         parser: the type of parser used by the server when parsing scripts. Available options: "dolphindb", "python", "kdb". Defaults to ParserType.Default, which is equivalant to "dolphindb".
+        auth: a TicketAuth or OAuthTokenAuth instance for unified authentication. Defaults to None.
 
     Note:
         set enableSSL =True to enable encrypted communication. It's also required to configure enableHTTPS =true in the server.
@@ -82,6 +84,7 @@ class Session(DBConnection):
         show_output: bool = True,
         sqlStd: SqlStd = SqlStd.DolphinDB,
         parser: Union[ParserType, Literal["dolphindb", "python", "kdb"]] = ParserType.Default,
+        auth: Optional[BaseAuth] = None,
     ):
         """Constructor of Session, inluding OpenSSL encryption, asynchronous mode, TCP detection, block granularity matching, compression, Pickle protocol."""
         if enableASYN is not None:
@@ -94,6 +97,13 @@ class Session(DBConnection):
         elif enablePickle:
             raise RuntimeError("When enablePickle=true, the parameter protocol must not be specified. ")
 
+        if auth is not None:
+            _validate_auth(auth)
+            if enableASYNC:
+                raise ValueError("auth cannot be used with enableASYNC=True.")
+            if userid or password:
+                raise ValueError("Cannot specify both 'auth' and 'userid'/'password'.")
+
         super().__init__(config={
             'enable_ssl': enableSSL,
             'enable_async': enableASYNC,
@@ -103,10 +113,11 @@ class Session(DBConnection):
             'show_output': show_output,
             'sql_std': sqlStd,
         })
+        self._auth = auth
         self.keep_alive_time = keepAliveTime
         self.enableChunkGranularityConfig = enableChunkGranularityConfig
         if host is not None and port is not None:
-            self.connect(host, port, userid, password, keepAliveTime=keepAliveTime)
+            self.connect(host, port, userid, password, keepAliveTime=keepAliveTime, auth=auth)
 
     def connect(
         self, host: str, port: int, userid: str = None, password: str = None, startup: str = None,
@@ -119,6 +130,7 @@ class Session(DBConnection):
         readTimeout: Optional[int] = None,
         writeTimeout: Optional[int] = None,
         usePublicName: bool = False,
+        auth: Optional[BaseAuth] = None,
     ) -> bool:
         """Establish connection, including initialization script, high availability, TCP detection.
 
@@ -141,6 +153,7 @@ class Session(DBConnection):
             timeout : the response wait timeout as a `datetime.timedelta`. It corresponds to the socket receive timeout. Defaults to None.
             readTimeout : legacy alias of `timeout`. Defaults to None.
             writeTimeout : legacy alias of `netTimeout`. Defaults to None.
+            auth : a TicketAuth or OAuthTokenAuth instance for unified authentication. Defaults to None (inherits the Session's auth unless `userid`/`password` are provided).
 
         Returns:
             whether the connection is established. True if established, otherwise False.
@@ -153,24 +166,40 @@ class Session(DBConnection):
             password = ""
         if startup is None:
             startup = ""
+        with self._mutex:
+            if auth is not None:
+                _validate_auth(auth)
+                if userid or password:
+                    raise ValueError("Cannot specify both 'auth' and 'userid'/'password'.")
+                effective_auth = auth
+            elif userid or password:
+                if not userid and self._auth is not None:
+                    raise ValueError("Cannot override SSO auth with password without userid.")
+                effective_auth = None
+            else:
+                effective_auth = self._auth
 
-        return super().connect(config={
-            'host': host,
-            'port': port,
-            'userid': userid,
-            'password': password,
-            'startup': startup,
-            'enable_high_availability': highAvailability,
-            'high_availability_sites': highAvailabilitySites,
-            'keep_alive_time': keepAliveTime,
-            'reconnect': reconnect,
-            'try_reconnect_nums': tryReconnectNums,
-            'net_timeout': netTimeout,
-            'timeout': timeout,
-            'read_timeout': readTimeout,
-            'write_timeout': writeTimeout,
-            'use_public_name': usePublicName,
-        })
+            res = super().connect(config={
+                'host': host,
+                'port': port,
+                'userid': userid,
+                'password': password,
+                'auth': effective_auth,
+                'startup': startup,
+                'enable_high_availability': highAvailability,
+                'high_availability_sites': highAvailabilitySites,
+                'keep_alive_time': keepAliveTime,
+                'reconnect': reconnect,
+                'try_reconnect_nums': tryReconnectNums,
+                'net_timeout': netTimeout,
+                'timeout': timeout,
+                'read_timeout': readTimeout,
+                'write_timeout': writeTimeout,
+                'use_public_name': usePublicName,
+            })
+            if res and (auth is not None or userid or password):
+                self._auth = effective_auth
+            return res
 
     def login(self, userid: str, password: str, enableEncryption: bool = True):
         """Manually log in to the server.
@@ -183,7 +212,9 @@ class Session(DBConnection):
         Note:
             Specify the userid and password in the connect() method to log in automatically.
         """
-        super().login(userid, password, enableEncryption)
+        with self._mutex:
+            super().login(userid, password, enableEncryption)
+            self._auth = None
 
     def isClosed(self) -> bool:
         """Check if the current Session has been closed.

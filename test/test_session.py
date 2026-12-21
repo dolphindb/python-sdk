@@ -948,9 +948,9 @@ CR_GIL_BLOCK_MAX_S = 5.0
 CR_GIL_RETRY_START_WAIT_S = 10.0
 CR_CLOSE_INTERRUPT_MAX_S = 3.0
 CR_CLOSE_TRIGGER_DELAY_S = 2.0
-CR_DFS_DB = "dfs://apy2078_retry_smoke"
+CR_DFS_DB = "dfs://apy2078_retry"
 CR_DFS_TBL = "pt"
-CR_WRITE_DB = "dfs://apy2078_write_smoke"
+CR_WRITE_DB = "dfs://apy2078_write"
 CR_WRITE_TBL = "pt"
 
 
@@ -1454,7 +1454,7 @@ class TestSessionChunkResolution:
             assert int(conn.run("cr_ha_always")) > 10
         finally:
             conn.close()
-
+    @pytest.mark.xdist_group(name='cr_write_db_group')
     def test_write_fails_before_append_not_written(self, cr_recovery_log):
         admin = ddb.Session(HOST, PORT, USER, PASSWD)
         try:
@@ -1484,7 +1484,7 @@ class TestSessionChunkResolution:
                 admin.run('if(existsDatabase("%s")){dropDatabase("%s")}' % (CR_WRITE_DB, CR_WRITE_DB))
             finally:
                 admin.close()
-
+    @pytest.mark.xdist_group(name='cr_write_db_group')
     def test_write_replay_after_append_behavior(self, cr_recovery_log):
         admin = ddb.Session(HOST, PORT, USER, PASSWD)
         try:

@@ -4,6 +4,7 @@
 #include <string>
 
 #include "Constant.h"
+#include "PyGilGuard.h"
 #include "pybind11/pybind11.h"
 
 namespace dolphindb {
@@ -38,7 +39,12 @@ public:
 
 private:
     static void destroy(py::object* value) {
-        if (value == nullptr || !Py_IsInitialized()) {
+        if (value == nullptr) {
+            return;
+        }
+        if (!isPythonAlive()) {
+            value->release();
+            delete value;
             return;
         }
         py::gil_scoped_acquire acquire;
